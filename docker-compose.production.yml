@@ -1,0 +1,55 @@
+version: '3.8'
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: makhzanko-api:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # These must be provided via a .env file or deployment secrets
+      - DATABASE_URL=${DATABASE_URL}
+      - JWT_SECRET=${JWT_SECRET}
+      - RUST_ENV=production
+      - API_PORT=8080
+      - DATABASE_MAX_CONNS=100
+      - FRONTEND_URL=${FRONTEND_URL:-https://makhzanco.com}
+    depends_on:
+      - db
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
+    # Essential for 5M concurrent load scaling, allows setting limits
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 1G
+        reservations:
+          cpus: '0.25'
+          memory: 200M
+
+  # Optional integrated DB, if using a managed RDS (recommended for 5M users), remove this service
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-makhzanko}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    command: >
+      postgres
+      -c max_connections=500
+      -c shared_buffers=1GB
+
+volumes:
+  pgdata:
