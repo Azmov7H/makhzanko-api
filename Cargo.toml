@@ -3,6 +3,14 @@ name = "makhzanko-api"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "makhzanko_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "makhzanko-api"
+path = "src/main.rs"
+
 [dependencies]
 # Web framework
 axum = { version = "0.8", features = ["json", "macros"] }
@@ -13,6 +21,15 @@ tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"]
 
 # Database
 mongodb = { version = "3.1" }
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "uuid",
+    "chrono",
+    "migrate",
+    "macros",
+] }
 futures-util = "0.3"
 bson = { version = "2", features = ["chrono-0_4"] }
 

@@ -1,36 +1,20 @@
 use std::sync::Arc;
 
-mod config;
-mod db;
-mod errors;
-mod auth;
-mod routes;
-mod middleware;
-mod models;
-
-pub use config::AppConfig;
-pub use db::Database;
-
-/// Shared application state passed to all handlers
-#[derive(Clone)]
-pub struct AppState {
-    pub db: Database,
-    pub config: Arc<AppConfig>,
-}
+use makhzanko_api::{routes, AppConfig, AppState, Database};
 
 #[tokio::main]
 async fn main() {
     // Load config
     dotenvy::dotenv().ok();
     let config = AppConfig::from_env().expect("Failed to load config");
-    
+
     // Initialize tracing
     let tracing_builder = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "makhzanko_api=debug,tower_http=debug".into()),
         );
-        
+
     if config.is_production() {
         tracing_builder.json().init();
     } else {
