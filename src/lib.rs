@@ -13,7 +13,6 @@ pub mod middleware;
 pub mod models;
 pub mod pg;
 pub mod routes;
-pub mod v1;
 
 pub use config::AppConfig;
 pub use db::Database;
@@ -23,7 +22,4 @@ pub use db::Database;
 pub struct AppState {
     pub db: Database,
     pub config: Arc<AppConfig>,
-    /// PostgreSQL pool for the rebuilt endpoints. `None` while the deployment
-    /// still points at MongoDB only.
-    pub pg: Option<sqlx::PgPool>,
 }
