@@ -1,0 +1,38 @@
+//! Versioned API for the rebuild.
+//!
+//! Everything lives under /api/v1 and is client-agnostic: a bearer token works
+//! for the desktop and mobile clients, the web app's httpOnly cookie is
+//! accepted as well, and nothing here assumes a browser.
+//!
+//! The v1 endpoints take their own state (a PostgreSQL pool and the config) so
+//! they do not depend on the MongoDB handle the legacy routes need. That is
+//! what lets the auth flow be tested end to end against a real database.
+
+use std::sync::Arc;
+
+use axum::Router;
+use sqlx::PgPool;
+
+use crate::AppConfig;
+
+pub mod auth;
+pub mod extract;
+pub mod users;
+
+#[derive(Clone)]
+pub struct V1State {
+    pub pg: PgPool,
+    pub config: Arc<AppConfig>,
+}
+
+/// Routes for the rebuilt API, with their state already provided.
+pub fn routes<S>(pg: PgPool, config: Arc<AppConfig>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let state = V1State { pg, config };
+    Router::new()
+        .merge(auth::routes())
+        .merge(users::routes())
+        .with_state(state)
+}
