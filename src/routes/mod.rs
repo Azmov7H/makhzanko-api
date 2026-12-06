@@ -1,4 +1,5 @@
 pub mod auth_routes;
+
 pub mod products;
 pub mod customers;
 pub mod suppliers;
@@ -48,6 +49,9 @@ pub fn create_router(state: AppState) -> Router {
         ])
         .allow_credentials(true);
 
+    // Rebuilt API surface (PostgreSQL). Mounted beside the MongoDB routes so
+    // both can run during the migration; the frontend moves over increment by
+    // increment and the old routes are deleted at the end.
     // Public routes (no auth required)
     let public_routes = Router::new()
         .merge(auth_routes::public_routes())
@@ -72,9 +76,17 @@ pub fn create_router(state: AppState) -> Router {
         .merge(activity_logs::routes())
         .layer(axum_middleware::from_fn_with_state(state.clone(), auth_middleware));
 
-    Router::new()
+    let mut router = Router::new()
         .merge(public_routes)
-        .merge(protected_routes)
+        .merge(protected_routes);
+
+    // The rebuilt endpoints only need PostgreSQL, so they are mounted only when
+    // a pool exists.
+    if let Some(pg) = state.pg.clone() {
+        router = router.merge(crate::v1::routes(pg, state.config.clone()));
+    }
+
+    router
         .layer(cors)
         .layer(axum::middleware::from_fn(crate::middleware::rate_limit_middleware))
         .layer(TraceLayer::new_for_http())
