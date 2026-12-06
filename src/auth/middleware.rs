@@ -4,13 +4,15 @@ use axum::{
     response::Response,
 };
 use axum_extra::extract::CookieJar;
-use mongodb::bson::doc;
+use mongodb::bson::{doc, Bson};
 use serde::{Deserialize};
 
 use crate::AppState;
 use crate::errors::ApiError;
+use crate::models::Role;
 
-/// Tenant context extracted from JWT — injected into handlers via request extensions
+/// Tenant context extracted from the JWT and the live user record —
+/// injected into handlers via request extensions.
 #[derive(Debug, Clone)]
 pub struct TenantContext {
     pub user_id: String,
@@ -22,6 +24,10 @@ pub struct TenantContext {
 
 /// Auth middleware: extracts JWT from cookie or Authorization header,
 /// verifies it, checks user is active in DB, and injects TenantContext.
+///
+/// The role always comes from the user record in the database, never from the
+/// token: a token minted while the user was an OWNER (or edited by hand) must
+/// not keep OWNER powers after the account is demoted or disabled.
 pub async fn auth_middleware(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -58,11 +64,19 @@ pub async fn auth_middleware(
         return Err(ApiError::Unauthorized);
     }
 
-    // 4. Inject TenantContext into request extensions
+    // 4. Role comes from the stored user record. An unreadable role is a
+    //    rejection, not a default.
+    let role = match user.role {
+        Some(Bson::String(stored)) => Role::from_stored_str(&stored),
+        _ => None,
+    }
+    .ok_or(ApiError::Unauthorized)?;
+
+    // 5. Inject TenantContext into request extensions
     let context = TenantContext {
         user_id: claims.user_id,
         tenant_id: claims.tenant_id,
-        role: claims.role,
+        role: role.to_string(),
         email: claims.email,
     };
 
@@ -71,13 +85,18 @@ pub async fn auth_middleware(
     Ok(next.run(req).await)
 }
 
-/// Minimal struct just for the auth check query
+/// Minimal struct just for the auth check query.
+///
+/// Fields the check does not interpret are read as raw BSON so a differently
+/// encoded document (for example a real BSON date in `deletedAt`) cannot make
+/// the lookup fail and lock a valid user out.
 #[derive(Debug, Deserialize)]
 struct UserCheck {
     #[serde(rename = "isActive")]
     is_active: bool,
     #[serde(rename = "deletedAt")]
-    deleted_at: Option<String>,
+    deleted_at: Option<Bson>,
     #[serde(rename = "tenantId")]
     tenant_id: String,
+    role: Option<Bson>,
 }
