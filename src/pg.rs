@@ -17,5 +17,5 @@ pub async fn connect(database_url: &str, max_connections: u32) -> Result<PgPool,
 /// Apply every migration in `migrations/`. Safe to run on every start: sqlx
 /// records what has already been applied.
 pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
-    sqlx::migrate!("./migrations").run(pool).await
+    sqlx::migrate!("./migrations/pg").run(pool).await
 }
