@@ -27,8 +27,21 @@ pub fn is_strong_jwt_secret(secret: &str) -> bool {
 
 impl AppConfig {
     pub fn from_env() -> Result<Self, std::env::VarError> {
+        Self::build(std::env::var("DATABASE_URL")?)
+    }
+
+    /// Config for a PostgreSQL-only deployment (the v1 API on Vercel), where the
+    /// legacy MongoDB handle is never opened, so DATABASE_URL is not required.
+    pub fn from_env_pg_only() -> Result<Self, std::env::VarError> {
+        let postgres_url = std::env::var("POSTGRES_URL")?;
+        let mut config = Self::build(String::new())?;
+        config.postgres_url = Some(postgres_url);
+        Ok(config)
+    }
+
+    fn build(database_url: String) -> Result<Self, std::env::VarError> {
         Ok(Self {
-            database_url: std::env::var("DATABASE_URL")?,
+            database_url,
             postgres_url: std::env::var("POSTGRES_URL")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),

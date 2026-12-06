@@ -11,6 +11,11 @@ path = "src/lib.rs"
 name = "makhzanko-api"
 path = "src/main.rs"
 
+# Vercel function entry point (PostgreSQL-only deployment).
+[[bin]]
+name = "vercel"
+path = "api/vercel.rs"
+
 [dependencies]
 # Web framework
 axum = { version = "0.8", features = ["json", "macros"] }
@@ -67,6 +72,7 @@ rand = "0.8"
 
 # High performance concurrent hashmap for custom rate limiting
 dashmap = "6"
+vercel_runtime = { version = "2.4.1", features = ["axum"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
