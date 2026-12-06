@@ -4,6 +4,16 @@ use makhzanko_api::{routes, AppConfig, AppState, Database};
 
 #[tokio::main]
 async fn main() {
+    // On Vercel the same crate is the serverless function. Whichever binary the
+    // builder runs, VERCEL is set, so hand off to the function entry point.
+    if std::env::var("VERCEL").is_ok() {
+        if let Err(error) = makhzanko_api::vercel_entry::run_vercel().await {
+            eprintln!("vercel function failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Load config
     dotenvy::dotenv().ok();
     let config = AppConfig::from_env().expect("Failed to load config");
