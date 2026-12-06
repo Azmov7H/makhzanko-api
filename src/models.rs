@@ -21,6 +21,21 @@ pub enum Role {
     Staff,
 }
 
+impl Role {
+    /// Parse a role from the string form stored in PostgreSQL and used on the
+    /// wire, e.g. "OWNER". Anything unrecognised is `None`, so callers reject
+    /// it instead of silently downgrading or upgrading the user.
+    pub fn from_stored_str(value: &str) -> Option<Role> {
+        match value {
+            "OWNER" => Some(Role::Owner),
+            "ADMIN" => Some(Role::Admin),
+            "MANAGER" => Some(Role::Manager),
+            "STAFF" => Some(Role::Staff),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for Role {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
