@@ -1,40 +1,42 @@
 use std::sync::Arc;
 
-mod config;
-mod db;
-mod errors;
-mod auth;
-mod routes;
-mod middleware;
-mod models;
-
-pub use config::AppConfig;
-pub use db::Database;
-
-/// Shared application state passed to all handlers
-#[derive(Clone)]
-pub struct AppState {
-    pub db: Database,
-    pub config: Arc<AppConfig>,
-}
+use makhzanko_api::{routes, AppConfig, AppState, Database};
 
 #[tokio::main]
 async fn main() {
     // Load config
     dotenvy::dotenv().ok();
     let config = AppConfig::from_env().expect("Failed to load config");
-    
+
+    // The rebuilt stack refuses to run on a forgeable secret. The MongoDB-era
+    // deployment may still be on the old placeholder, so it only gets a warning
+    // until the new stack is deployed with a real JWT_SECRET.
+    if config.postgres_url.is_some()
+        && !makhzanko_api::config::is_strong_jwt_secret(&config.jwt_secret)
+    {
+        panic!(
+            "JWT_SECRET must be set to a secret of at least {} characters before the PostgreSQL stack runs",
+            makhzanko_api::config::MIN_JWT_SECRET_LEN
+        );
+    }
+
     // Initialize tracing
     let tracing_builder = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "makhzanko_api=debug,tower_http=debug".into()),
         );
-        
+
     if config.is_production() {
         tracing_builder.json().init();
     } else {
         tracing_builder.init();
+    }
+
+    if !makhzanko_api::config::is_strong_jwt_secret(&config.jwt_secret) {
+        tracing::warn!(
+            "JWT_SECRET is the legacy placeholder: tokens are forgeable. Set a real secret before the rebuilt stack is deployed."
+        );
     }
 
     let config = Arc::new(config);
@@ -49,9 +51,25 @@ async fn main() {
 
     tracing::info!(max_connections = config.database_max_conns, "Connected to database and initialized indexes");
 
+    // PostgreSQL is optional until the rebuild is deployed.
+    let pg = match &config.postgres_url {
+        Some(url) => {
+            let pool = makhzanko_api::pg::connect(url, 10)
+                .await
+                .expect("Failed to connect to PostgreSQL");
+            makhzanko_api::pg::migrate(&pool)
+                .await
+                .expect("Failed to apply PostgreSQL migrations");
+            tracing::info!("Connected to PostgreSQL and applied migrations");
+            Some(pool)
+        }
+        None => None,
+    };
+
     let state = AppState {
         db,
         config: config.clone(),
+        pg,
     };
 
     // Build router
