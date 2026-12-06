@@ -101,13 +101,11 @@ async fn create_user(
     };
 
     let id = crate::routes::auth_routes::generate_cuid_public();
-    let role_str = body.role.as_deref().unwrap_or("STAFF");
-    let role = match role_str {
-        "OWNER" => crate::models::Role::Owner,
-        "ADMIN" => crate::models::Role::Admin,
-        "MANAGER" => crate::models::Role::Manager,
-        _ => crate::models::Role::Staff,
-    };
+    let role = body
+        .role
+        .as_deref()
+        .and_then(crate::models::Role::from_stored_str)
+        .unwrap_or(crate::models::Role::Staff);
 
     let user = User {
         id: id.clone(),
@@ -139,14 +137,30 @@ async fn update_user(
         return Err(ApiError::Forbidden);
     }
 
+    // Role changes are OWNER-only: an ADMIN manages the team but cannot
+    // promote anyone (including themselves). The stored value is normalised
+    // so only the four known roles can ever reach the database.
+    let new_role = match body.role.as_deref() {
+        Some(raw) => {
+            if ctx.role != "OWNER" {
+                return Err(ApiError::Forbidden);
+            }
+            Some(
+                crate::models::Role::from_stored_str(raw)
+                    .ok_or_else(|| ApiError::BadRequest(format!("Unknown role: {}", raw)))?,
+            )
+        }
+        None => None,
+    };
+
     let users_col = state.db.db.collection::<User>("User");
     
     let mut update_doc = mongodb::bson::Document::new();
     if let Some(name) = body.name {
         update_doc.insert("name", name);
     }
-    if let Some(role) = body.role {
-        update_doc.insert("role", role);
+    if let Some(role) = new_role {
+        update_doc.insert("role", role.to_string());
     }
     if let Some(is_active) = body.is_active {
         update_doc.insert("isActive", is_active);
