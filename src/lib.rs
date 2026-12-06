@@ -14,6 +14,7 @@ pub mod models;
 pub mod pg;
 pub mod routes;
 pub mod v1;
+pub mod vercel_entry;
 
 pub use config::AppConfig;
 pub use db::Database;
