@@ -120,26 +120,136 @@ async fn create_return(
         return Err(ApiError::BadRequest("No items in return".to_string()));
     }
 
+    let mut session = state
+        .db
+        .client
+        .start_session()
+        .await
+        .map_err(ApiError::Database)?;
+    session.start_transaction().await.map_err(ApiError::Database)?;
+
+    match persist_return(&state, &ctx, &body, &mut session).await {
+        Ok(record) => {
+            session.commit_transaction().await.map_err(ApiError::Database)?;
+            Ok(Json(record))
+        }
+        Err(err) => {
+            let _ = session.abort_transaction().await;
+            Err(err)
+        }
+    }
+}
+
+async fn persist_return(
+    state: &AppState,
+    ctx: &TenantContext,
+    body: &CreateReturnRequest,
+    session: &mut mongodb::ClientSession,
+) -> ApiResult<ReturnModel> {
     let invoices_col = state.db.db.collection::<mongodb::bson::Document>("Invoice");
-    let invoice_exists = invoices_col
+    let invoice = invoices_col
         .find_one(doc! { "_id": &body.invoice_id, "tenantId": &ctx.tenant_id })
+        .session(&mut *session)
+        .await
+        .map_err(ApiError::Database)?
+        .ok_or_else(|| ApiError::NotFound("Invoice not found".to_string()))?;
+
+    let sale_id = invoice
+        .get_str("saleId")
+        .map_err(|_| ApiError::BadRequest("Invoice has no linked sale".to_string()))?
+        .to_string();
+
+    // What the sale actually sold, per product, at the price it was sold for.
+    let sale_items_col = state.db.db.collection::<mongodb::bson::Document>("SaleItem");
+    let mut sold_cursor = sale_items_col
+        .find(doc! { "saleId": &sale_id })
+        .session(&mut *session)
         .await
         .map_err(ApiError::Database)?;
 
-    if invoice_exists.is_none() {
-        return Err(ApiError::NotFound("Invoice not found".to_string()));
+    let mut sold: std::collections::HashMap<String, (i32, Decimal)> = std::collections::HashMap::new();
+    while sold_cursor.advance(&mut *session).await.map_err(ApiError::Database)? {
+        let item = sold_cursor.deserialize_current().map_err(ApiError::Database)?;
+        let product_id = item.get_str("productId").unwrap_or_default().to_string();
+        let quantity = crate::routes::sales::stock_quantity(&item);
+        let price = item
+            .get_str("price")
+            .ok()
+            .and_then(|p| p.parse::<Decimal>().ok())
+            .unwrap_or_default();
+        let entry = sold.entry(product_id).or_insert((0, price));
+        entry.0 += quantity;
     }
 
-    let mut items_total = 0.0;
+    // What has already come back on this invoice.
+    let returns_col = state.db.db.collection::<ReturnModel>("Return");
+    let mut existing_cursor = returns_col
+        .find(doc! { "invoiceId": &body.invoice_id, "tenantId": &ctx.tenant_id })
+        .session(&mut *session)
+        .await
+        .map_err(ApiError::Database)?;
+    let mut return_ids: Vec<String> = Vec::new();
+    while existing_cursor.advance(&mut *session).await.map_err(ApiError::Database)? {
+        let existing = existing_cursor.deserialize_current().map_err(ApiError::Database)?;
+        return_ids.push(existing.id);
+    }
+
+    let return_items_col = state.db.db.collection::<mongodb::bson::Document>("ReturnItem");
+    let mut returned: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
+    if !return_ids.is_empty() {
+        let mut returned_cursor = return_items_col
+            .find(doc! { "returnId": { "$in": &return_ids } })
+            .session(&mut *session)
+            .await
+            .map_err(ApiError::Database)?;
+        while returned_cursor.advance(&mut *session).await.map_err(ApiError::Database)? {
+            let item = returned_cursor.deserialize_current().map_err(ApiError::Database)?;
+            let product_id = item.get_str("productId").unwrap_or_default().to_string();
+            *returned.entry(product_id).or_insert(0) += crate::routes::sales::stock_quantity(&item);
+        }
+    }
+
+    let mut lines: Vec<(String, i32, Decimal)> = Vec::new();
+    let mut items_total = Decimal::ZERO;
     for item in &body.items {
-        items_total += item.price * (item.quantity as f64);
+        if item.quantity <= 0 {
+            return Err(ApiError::BadRequest("Quantity must be positive".to_string()));
+        }
+
+        let (sold_quantity, unit_price) = sold
+            .get(&item.product_id)
+            .copied()
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "Product {} is not part of invoice {}",
+                    item.product_id, body.invoice_id
+                ))
+            })?;
+
+        let already = *returned.get(&item.product_id).unwrap_or(&0);
+        let remaining = sold_quantity - already;
+        if item.quantity > remaining {
+            return Err(ApiError::BadRequest(format!(
+                "Cannot return {} of product {}: {} left to return on this invoice",
+                item.quantity, item.product_id, remaining
+            )));
+        }
+
+        items_total += unit_price * Decimal::from(item.quantity);
+        lines.push((item.product_id.clone(), item.quantity, unit_price));
     }
 
     let refund_amount = items_total;
-    let return_id = crate::routes::auth_routes::generate_cuid_public();
+    let number = crate::routes::sales::next_sequence(
+        state,
+        session,
+        &format!("return-{}", ctx.tenant_id),
+    )
+    .await?;
 
     let year = chrono::Utc::now().format("%Y").to_string();
-    let token = format!("RET-{}-{}", year, crate::routes::auth_routes::generate_cuid_public().chars().skip(1).take(5).collect::<String>());
+    let token = format!("RET-{}-{:04}", year, number);
+    let return_id = crate::routes::auth_routes::generate_cuid_public();
 
     let return_obj = ReturnModel {
         id: return_id.clone(),
@@ -149,43 +259,51 @@ async fn create_return(
         return_type: body.return_type.clone(),
         reason: body.reason.clone(),
         notes: body.notes.clone(),
-        items_total: Decimal::from_f64_retain(items_total).unwrap_or_default().to_string(),
+        items_total: items_total.to_string(),
         discount_share: "0".to_string(),
-        refund_amount: Decimal::from_f64_retain(refund_amount).unwrap_or_default().to_string(),
+        refund_amount: refund_amount.to_string(),
         status: "COMPLETED".to_string(),
         payment_type: crate::models::PaymentType::Cash,
         created_at: chrono::Utc::now().naive_utc().to_string(),
     };
 
-    let returns_col = state.db.db.collection::<ReturnModel>("Return");
-    returns_col.insert_one(&return_obj).await.map_err(ApiError::Database)?;
-
-    let return_items_col = state.db.db.collection::<mongodb::bson::Document>("ReturnItem");
-    let stock_col = state.db.db.collection::<mongodb::bson::Document>("Stock");
-
-    for item in &body.items {
-        let item_id = crate::routes::auth_routes::generate_cuid_public();
-
-        return_items_col.insert_one(doc! {
-            "_id": item_id,
-            "returnId": &return_id,
-            "productId": &item.product_id,
-            "quantity": item.quantity,
-            "price": Decimal::from_f64_retain(item.price).unwrap_or_default().to_string(),
-            "cost": "0"
-        })
+    returns_col
+        .insert_one(&return_obj)
+        .session(&mut *session)
         .await
         .map_err(ApiError::Database)?;
+
+    let stock_col = state.db.db.collection::<mongodb::bson::Document>("Stock");
+    for (product_id, quantity, unit_price) in &lines {
+        let item_id = crate::routes::auth_routes::generate_cuid_public();
+        return_items_col
+            .insert_one(doc! {
+                "_id": item_id,
+                "returnId": &return_id,
+                "productId": product_id,
+                "quantity": *quantity,
+                "price": unit_price.to_string(),
+                "cost": "0"
+            })
+            .session(&mut *session)
+            .await
+            .map_err(ApiError::Database)?;
 
         let stock_id = crate::routes::auth_routes::generate_cuid_public();
-        stock_col.update_one(
-            doc! { "warehouseId": &body.warehouse_id, "productId": &item.product_id, "tenantId": &ctx.tenant_id },
-            doc! { "$inc": { "quantity": item.quantity }, "$setOnInsert": { "_id": stock_id } }
-        )
-        .upsert(true)
-        .await
-        .map_err(ApiError::Database)?;
+        stock_col
+            .update_one(
+                doc! {
+                    "warehouseId": &body.warehouse_id,
+                    "productId": product_id,
+                    "tenantId": &ctx.tenant_id
+                },
+                doc! { "$inc": { "quantity": *quantity }, "$setOnInsert": { "_id": stock_id } },
+            )
+            .upsert(true)
+            .session(&mut *session)
+            .await
+            .map_err(ApiError::Database)?;
     }
 
-    Ok(Json(return_obj))
+    Ok(return_obj)
 }
