@@ -28,6 +28,9 @@ pub enum ApiError {
 
     #[error("Database error")]
     Database(#[from] mongodb::error::Error),
+
+    #[error("Database error")]
+    Sqlx(#[from] sqlx::Error),
 }
 
 impl IntoResponse for ApiError {
@@ -44,6 +47,10 @@ impl IntoResponse for ApiError {
             }
             ApiError::Database(err) => {
                 tracing::error!("Database error: {:?}", err);
+                (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string())
+            }
+            ApiError::Sqlx(err) => {
+                tracing::error!("PostgreSQL error: {:?}", err);
                 (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string())
             }
         };

@@ -67,3 +67,6 @@ rand = "0.8"
 
 # High performance concurrent hashmap for custom rate limiting
 dashmap = "6"
+
+[dev-dependencies]
+http-body-util = "0.1"
