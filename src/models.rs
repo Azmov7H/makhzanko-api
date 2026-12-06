@@ -21,6 +21,21 @@ pub enum Role {
     Staff,
 }
 
+impl Role {
+    /// Parse a role from the string stored in MongoDB (and used on the wire),
+    /// e.g. "OWNER". Anything unrecognised is `None` so callers can reject it
+    /// instead of silently downgrading or upgrading the user.
+    pub fn from_stored_str(value: &str) -> Option<Role> {
+        match value {
+            "OWNER" => Some(Role::Owner),
+            "ADMIN" => Some(Role::Admin),
+            "MANAGER" => Some(Role::Manager),
+            "STAFF" => Some(Role::Staff),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for Role {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -381,4 +396,31 @@ pub struct ActivityLog {
     pub user_agent: Option<String>,
     #[serde(rename = "createdAt")]
     pub created_at: NaiveDateTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_every_stored_role() {
+        assert_eq!(Role::from_stored_str("OWNER"), Some(Role::Owner));
+        assert_eq!(Role::from_stored_str("ADMIN"), Some(Role::Admin));
+        assert_eq!(Role::from_stored_str("MANAGER"), Some(Role::Manager));
+        assert_eq!(Role::from_stored_str("STAFF"), Some(Role::Staff));
+    }
+
+    #[test]
+    fn rejects_unknown_or_miscased_roles() {
+        assert_eq!(Role::from_stored_str("owner"), None);
+        assert_eq!(Role::from_stored_str("SUPERADMIN"), None);
+        assert_eq!(Role::from_stored_str(""), None);
+    }
+
+    #[test]
+    fn stored_string_round_trips() {
+        for role in [Role::Owner, Role::Admin, Role::Manager, Role::Staff] {
+            assert_eq!(Role::from_stored_str(&role.to_string()), Some(role));
+        }
+    }
 }
