@@ -176,14 +176,14 @@ async fn create_sale(
             ));
         }
 
-        let product: Option<(Decimal,)> =
-            sqlx::query_as("select price from products where id = $1 and tenant_id = $2")
+        let product: Option<(Decimal, String)> =
+            sqlx::query_as("select price, sku from products where id = $1 and tenant_id = $2")
                 .bind(item.product_id)
                 .bind(user.tenant_id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let listed = match product {
-            Some((price,)) => price,
+        let (listed, sku) = match product {
+            Some((price, sku)) => (price, sku),
             None => {
                 return Err(ApiError::NotFound(format!(
                     "product {} not found",
@@ -211,9 +211,10 @@ async fn create_sale(
         let current = current.map(|(quantity,)| quantity).unwrap_or_default();
         let next = current - item.quantity;
         if next < Decimal::ZERO {
+            // Name the product the way the shop names it, not by its id: this
+            // message is shown to the person at the counter.
             return Err(ApiError::BadRequest(format!(
-                "only {current} of {} in stock",
-                item.product_id
+                "only {current} of {sku} in stock"
             )));
         }
 
