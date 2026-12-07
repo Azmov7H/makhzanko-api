@@ -18,6 +18,7 @@ use crate::AppConfig;
 pub mod auth;
 pub mod extract;
 pub mod inventory;
+pub mod movements;
 pub mod users;
 
 #[derive(Clone)]
@@ -36,5 +37,6 @@ where
         .merge(auth::routes())
         .merge(users::routes())
         .merge(inventory::routes())
+        .merge(movements::routes())
         .with_state(state)
 }
