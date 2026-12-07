@@ -20,6 +20,7 @@ pub mod customers;
 pub mod extract;
 pub mod inventory;
 pub mod movements;
+pub mod purchases;
 pub mod sales;
 pub mod installments;
 pub mod suppliers;
@@ -46,6 +47,7 @@ where
         .merge(customers::routes())
         .merge(sales::routes())
         .merge(installments::routes())
+        .merge(purchases::routes())
         .merge(suppliers::routes())
         .merge(tenant::routes())
         .with_state(state)
