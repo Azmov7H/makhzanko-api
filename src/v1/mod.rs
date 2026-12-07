@@ -20,6 +20,7 @@ pub mod customers;
 pub mod extract;
 pub mod inventory;
 pub mod movements;
+pub mod sales;
 pub mod users;
 
 #[derive(Clone)]
@@ -40,5 +41,6 @@ where
         .merge(inventory::routes())
         .merge(movements::routes())
         .merge(customers::routes())
+        .merge(sales::routes())
         .with_state(state)
 }
