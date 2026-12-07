@@ -1,0 +1,285 @@
+//! Sales: what left the shop, for how much, and at whose price.
+//!
+//! One sale is written in one transaction: the stock level comes down, a
+//! movement is recorded against it, the sale header is numbered, and the lines
+//! keep the price they were sold at. A sale that would take stock below zero is
+//! refused, and nothing from it is stored.
+
+use axum::{
+    extract::{Path, State},
+    routing::get,
+    Json, Router,
+};
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::extract::AuthUser;
+use super::V1State;
+use crate::errors::{ApiError, ApiResult};
+
+pub fn routes() -> Router<V1State> {
+    Router::new()
+        .route("/api/v1/sales", get(list_sales).post(create_sale))
+        .route("/api/v1/sales/{id}", get(get_sale))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct Sale {
+    pub id: Uuid,
+    pub number: i64,
+    #[serde(rename = "customerId")]
+    pub customer_id: Option<Uuid>,
+    #[serde(rename = "warehouseId")]
+    pub warehouse_id: Uuid,
+    pub total: Decimal,
+    pub note: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct SaleItem {
+    pub id: Uuid,
+    #[serde(rename = "productId")]
+    pub product_id: Uuid,
+    pub quantity: Decimal,
+    #[serde(rename = "unitPrice")]
+    pub unit_price: Decimal,
+    #[serde(rename = "lineTotal")]
+    pub line_total: Decimal,
+}
+
+#[derive(Serialize)]
+pub struct SaleWithItems {
+    #[serde(flatten)]
+    pub sale: Sale,
+    pub items: Vec<SaleItem>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateSaleRequest {
+    #[serde(rename = "warehouseId")]
+    pub warehouse_id: Uuid,
+    #[serde(rename = "customerId")]
+    pub customer_id: Option<Uuid>,
+    pub note: Option<String>,
+    pub items: Vec<CreateSaleItem>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateSaleItem {
+    #[serde(rename = "productId")]
+    pub product_id: Uuid,
+    pub quantity: Decimal,
+    /// Left out means the product's current price.
+    #[serde(rename = "unitPrice")]
+    pub unit_price: Option<Decimal>,
+}
+
+const SALE_COLUMNS: &str =
+    "id, number, customer_id, warehouse_id, total, note, created_at";
+
+async fn list_sales(
+    State(state): State<V1State>,
+    user: AuthUser,
+) -> ApiResult<Json<Vec<Sale>>> {
+    let rows = sqlx::query_as::<_, Sale>(&format!(
+        "select {SALE_COLUMNS} from sales where tenant_id = $1 order by created_at desc limit 100"
+    ))
+    .bind(user.tenant_id)
+    .fetch_all(&state.pg)
+    .await?;
+    Ok(Json(rows))
+}
+
+async fn get_sale(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<SaleWithItems>> {
+    let sale = sqlx::query_as::<_, Sale>(&format!(
+        "select {SALE_COLUMNS} from sales where id = $1 and tenant_id = $2"
+    ))
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&state.pg)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("sale not found".to_string()))?;
+
+    let items = items_of(&state.pg, sale.id).await?;
+    Ok(Json(SaleWithItems { sale, items }))
+}
+
+async fn items_of(pool: &sqlx::PgPool, sale_id: Uuid) -> ApiResult<Vec<SaleItem>> {
+    let items = sqlx::query_as::<_, SaleItem>(
+        "select id, product_id, quantity, unit_price, line_total \
+         from sale_items where sale_id = $1 order by id",
+    )
+    .bind(sale_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(items)
+}
+
+async fn create_sale(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Json(body): Json<CreateSaleRequest>,
+) -> ApiResult<Json<SaleWithItems>> {
+    if body.items.is_empty() {
+        return Err(ApiError::BadRequest(
+            "a sale needs at least one item".to_string(),
+        ));
+    }
+
+    let mut tx = state.pg.begin().await?;
+
+    let warehouse: Option<(Uuid,)> =
+        sqlx::query_as("select id from warehouses where id = $1 and tenant_id = $2")
+            .bind(body.warehouse_id)
+            .bind(user.tenant_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if warehouse.is_none() {
+        return Err(ApiError::NotFound("warehouse not found".to_string()));
+    }
+
+    if let Some(customer_id) = body.customer_id {
+        let customer: Option<(Uuid,)> =
+            sqlx::query_as("select id from customers where id = $1 and tenant_id = $2")
+                .bind(customer_id)
+                .bind(user.tenant_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if customer.is_none() {
+            return Err(ApiError::NotFound("customer not found".to_string()));
+        }
+    }
+
+    // Number the sale inside its tenant. The unique (tenant_id, number) index
+    // is the backstop if two sales are created at the same instant.
+    let (number,): (i64,) =
+        sqlx::query_as("select coalesce(max(number), 0) + 1 from sales where tenant_id = $1")
+            .bind(user.tenant_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let mut total = Decimal::ZERO;
+    let mut lines = Vec::new();
+
+    for item in &body.items {
+        if item.quantity <= Decimal::ZERO {
+            return Err(ApiError::BadRequest(
+                "every line needs a positive quantity".to_string(),
+            ));
+        }
+
+        let product: Option<(Decimal,)> =
+            sqlx::query_as("select price from products where id = $1 and tenant_id = $2")
+                .bind(item.product_id)
+                .bind(user.tenant_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let listed = match product {
+            Some((price,)) => price,
+            None => {
+                return Err(ApiError::NotFound(format!(
+                    "product {} not found",
+                    item.product_id
+                )))
+            }
+        };
+
+        let unit_price = item.unit_price.unwrap_or(listed);
+        if unit_price < Decimal::ZERO {
+            return Err(ApiError::BadRequest(
+                "a unit price cannot be negative".to_string(),
+            ));
+        }
+
+        // Lock the level row so a concurrent sale cannot read the same balance.
+        let current: Option<(Decimal,)> = sqlx::query_as(
+            "select quantity from stock_levels \
+             where warehouse_id = $1 and product_id = $2 for update",
+        )
+        .bind(body.warehouse_id)
+        .bind(item.product_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let current = current.map(|(quantity,)| quantity).unwrap_or_default();
+        let next = current - item.quantity;
+        if next < Decimal::ZERO {
+            return Err(ApiError::BadRequest(format!(
+                "only {current} of {} in stock",
+                item.product_id
+            )));
+        }
+
+        sqlx::query(
+            "insert into stock_levels (warehouse_id, product_id, quantity) values ($1, $2, $3) \
+             on conflict (warehouse_id, product_id) \
+             do update set quantity = $3, updated_at = now()",
+        )
+        .bind(body.warehouse_id)
+        .bind(item.product_id)
+        .bind(next)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "insert into stock_movements \
+                (tenant_id, warehouse_id, product_id, delta, reason, note, created_by) \
+             values ($1, $2, $3, $4, 'sale', $5, $6)",
+        )
+        .bind(user.tenant_id)
+        .bind(body.warehouse_id)
+        .bind(item.product_id)
+        .bind(-item.quantity)
+        .bind(format!("sale #{number}"))
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+
+        let line_total = (item.quantity * unit_price).round_dp(2);
+        total += line_total;
+        lines.push((item.product_id, item.quantity, unit_price, line_total));
+    }
+
+    let sale = sqlx::query_as::<_, Sale>(&format!(
+        "insert into sales (tenant_id, customer_id, warehouse_id, number, total, note, created_by) \
+         values ($1, $2, $3, $4, $5, $6, $7) \
+         returning {SALE_COLUMNS}"
+    ))
+    .bind(user.tenant_id)
+    .bind(body.customer_id)
+    .bind(body.warehouse_id)
+    .bind(number)
+    .bind(total)
+    .bind(body.note.as_deref())
+    .bind(user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let mut items = Vec::new();
+    for (product_id, quantity, unit_price, line_total) in lines {
+        let item = sqlx::query_as::<_, SaleItem>(
+            "insert into sale_items (sale_id, product_id, quantity, unit_price, line_total) \
+             values ($1, $2, $3, $4, $5) \
+             returning id, product_id, quantity, unit_price, line_total",
+        )
+        .bind(sale.id)
+        .bind(product_id)
+        .bind(quantity)
+        .bind(unit_price)
+        .bind(line_total)
+        .fetch_one(&mut *tx)
+        .await?;
+        items.push(item);
+    }
+
+    tx.commit().await?;
+
+    Ok(Json(SaleWithItems { sale, items }))
+}
