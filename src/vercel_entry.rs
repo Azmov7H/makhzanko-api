@@ -29,9 +29,18 @@ pub async fn run_vercel() -> Result<(), Error> {
         .await
         .map_err(|error| Error::from(format!("migration failed: {error}")))?;
 
-    let app = Router::new().nest("/api/v1", v1::routes(pool, config));
-
-    let app = ServiceBuilder::new().layer(VercelLayer::new()).service(app);
+    let app = ServiceBuilder::new()
+        .layer(VercelLayer::new())
+        .service(router(pool, config));
 
     run(app).await
+}
+
+/// The function's router.
+///
+/// `v1::routes` already carries the `/api/v1` prefix on every route, so the
+/// router is merged rather than nested: nesting would serve
+/// `/api/v1/api/v1/...` and 404 the paths the web app and the tests use.
+pub fn router(pool: sqlx::PgPool, config: Arc<AppConfig>) -> Router {
+    Router::new().merge(v1::routes(pool, config))
 }
