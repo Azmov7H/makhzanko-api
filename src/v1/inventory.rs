@@ -1,0 +1,238 @@
+//! Warehouses, products and stock levels.
+//!
+//! Everything is tenant-scoped: the tenant comes from the authenticated user,
+//! never from the request body, so one shop can never read or write another
+//! shop's stock. A stock level is keyed by (warehouse, product) and is written
+//! through one upsert, which keeps concurrent adjustments from creating
+//! duplicate rows.
+
+use axum::{
+    extract::State,
+    routing::{get, post},
+    Json, Router,
+};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::extract::AuthUser;
+use super::V1State;
+use crate::errors::{ApiError, ApiResult};
+
+pub fn routes() -> Router<V1State> {
+    Router::new()
+        .route("/api/v1/warehouses", get(list_warehouses).post(create_warehouse))
+        .route("/api/v1/products", get(list_products).post(create_product))
+        .route("/api/v1/stock", get(list_stock))
+        .route("/api/v1/stock/adjust", post(adjust_stock))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct Warehouse {
+    pub id: Uuid,
+    pub name: String,
+    pub code: String,
+}
+
+#[derive(Deserialize)]
+pub struct CreateWarehouseRequest {
+    pub name: String,
+    pub code: String,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct Product {
+    pub id: Uuid,
+    pub sku: String,
+    pub name: String,
+    pub unit: String,
+    pub price: Decimal,
+}
+
+#[derive(Deserialize)]
+pub struct CreateProductRequest {
+    pub sku: String,
+    pub name: String,
+    pub unit: Option<String>,
+    pub price: Option<Decimal>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct StockLevel {
+    #[serde(rename = "warehouseId")]
+    pub warehouse_id: Uuid,
+    #[serde(rename = "productId")]
+    pub product_id: Uuid,
+    pub quantity: Decimal,
+}
+
+#[derive(Deserialize)]
+pub struct AdjustStockRequest {
+    #[serde(rename = "warehouseId")]
+    pub warehouse_id: Uuid,
+    #[serde(rename = "productId")]
+    pub product_id: Uuid,
+    pub quantity: Decimal,
+}
+
+async fn list_warehouses(
+    State(state): State<V1State>,
+    user: AuthUser,
+) -> ApiResult<Json<Vec<Warehouse>>> {
+    let rows = sqlx::query_as::<_, Warehouse>(
+        "select id, name, code from warehouses where tenant_id = $1 order by created_at",
+    )
+    .bind(user.tenant_id)
+    .fetch_all(&state.pg)
+    .await?;
+    Ok(Json(rows))
+}
+
+async fn create_warehouse(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Json(body): Json<CreateWarehouseRequest>,
+) -> ApiResult<Json<Warehouse>> {
+    let name = body.name.trim();
+    let code = body.code.trim();
+    if name.is_empty() || code.is_empty() {
+        return Err(ApiError::BadRequest("name and code are required".to_string()));
+    }
+
+    let row = sqlx::query_as::<_, Warehouse>(
+        "insert into warehouses (tenant_id, name, code) values ($1, $2, $3) \
+         returning id, name, code",
+    )
+    .bind(user.tenant_id)
+    .bind(name)
+    .bind(code)
+    .fetch_one(&state.pg)
+    .await
+    .map_err(duplicate_code)?;
+
+    Ok(Json(row))
+}
+
+async fn list_products(
+    State(state): State<V1State>,
+    user: AuthUser,
+) -> ApiResult<Json<Vec<Product>>> {
+    let rows = sqlx::query_as::<_, Product>(
+        "select id, sku, name, unit, price from products where tenant_id = $1 order by created_at",
+    )
+    .bind(user.tenant_id)
+    .fetch_all(&state.pg)
+    .await?;
+    Ok(Json(rows))
+}
+
+async fn create_product(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Json(body): Json<CreateProductRequest>,
+) -> ApiResult<Json<Product>> {
+    let sku = body.sku.trim();
+    let name = body.name.trim();
+    if sku.is_empty() || name.is_empty() {
+        return Err(ApiError::BadRequest("sku and name are required".to_string()));
+    }
+    let unit = body.unit.unwrap_or_else(|| "piece".to_string());
+    let price = body.price.unwrap_or_default();
+    if price < Decimal::ZERO {
+        return Err(ApiError::BadRequest("price cannot be negative".to_string()));
+    }
+
+    let row = sqlx::query_as::<_, Product>(
+        "insert into products (tenant_id, sku, name, unit, price) values ($1, $2, $3, $4, $5) \
+         returning id, sku, name, unit, price",
+    )
+    .bind(user.tenant_id)
+    .bind(sku)
+    .bind(name)
+    .bind(unit.trim())
+    .bind(price)
+    .fetch_one(&state.pg)
+    .await
+    .map_err(duplicate_sku)?;
+
+    Ok(Json(row))
+}
+
+async fn list_stock(
+    State(state): State<V1State>,
+    user: AuthUser,
+) -> ApiResult<Json<Vec<StockLevel>>> {
+    let rows = sqlx::query_as::<_, StockLevel>(
+        "select s.warehouse_id, s.product_id, s.quantity \
+         from stock_levels s \
+         join warehouses w on w.id = s.warehouse_id \
+         where w.tenant_id = $1 \
+         order by s.updated_at desc",
+    )
+    .bind(user.tenant_id)
+    .fetch_all(&state.pg)
+    .await?;
+    Ok(Json(rows))
+}
+
+async fn adjust_stock(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Json(body): Json<AdjustStockRequest>,
+) -> ApiResult<Json<StockLevel>> {
+    if body.quantity < Decimal::ZERO {
+        return Err(ApiError::BadRequest(
+            "quantity cannot be negative".to_string(),
+        ));
+    }
+
+    // Both rows must belong to this tenant, which also proves the product and
+    // the warehouse exist. Anything else is indistinguishable from missing.
+    let owned: Option<(Uuid,)> = sqlx::query_as(
+        "select w.id from warehouses w \
+         join products p on p.tenant_id = w.tenant_id \
+         where w.id = $1 and p.id = $2 and w.tenant_id = $3",
+    )
+    .bind(body.warehouse_id)
+    .bind(body.product_id)
+    .bind(user.tenant_id)
+    .fetch_optional(&state.pg)
+    .await?;
+    if owned.is_none() {
+        return Err(ApiError::NotFound(
+            "warehouse or product not found".to_string(),
+        ));
+    }
+
+    let row = sqlx::query_as::<_, StockLevel>(
+        "insert into stock_levels (warehouse_id, product_id, quantity) values ($1, $2, $3) \
+         on conflict (warehouse_id, product_id) \
+         do update set quantity = excluded.quantity, updated_at = now() \
+         returning warehouse_id, product_id, quantity",
+    )
+    .bind(body.warehouse_id)
+    .bind(body.product_id)
+    .bind(body.quantity)
+    .fetch_one(&state.pg)
+    .await?;
+
+    Ok(Json(row))
+}
+
+fn duplicate_code(error: sqlx::Error) -> ApiError {
+    match &error {
+        sqlx::Error::Database(db) if db.is_unique_violation() => {
+            ApiError::Conflict("a warehouse with that code already exists".to_string())
+        }
+        _ => ApiError::Sqlx(error),
+    }
+}
+
+fn duplicate_sku(error: sqlx::Error) -> ApiError {
+    match &error {
+        sqlx::Error::Database(db) if db.is_unique_violation() => {
+            ApiError::Conflict("a product with that SKU already exists".to_string())
+        }
+        _ => ApiError::Sqlx(error),
+    }
+}
