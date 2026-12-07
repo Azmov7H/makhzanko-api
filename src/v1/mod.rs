@@ -16,8 +16,10 @@ use sqlx::PgPool;
 use crate::AppConfig;
 
 pub mod auth;
+pub mod customers;
 pub mod extract;
 pub mod inventory;
+pub mod movements;
 pub mod users;
 
 #[derive(Clone)]
@@ -36,5 +38,7 @@ where
         .merge(auth::routes())
         .merge(users::routes())
         .merge(inventory::routes())
+        .merge(movements::routes())
+        .merge(customers::routes())
         .with_state(state)
 }
