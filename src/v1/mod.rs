@@ -25,6 +25,7 @@ pub mod sales;
 pub mod expenses;
 pub mod installments;
 pub mod suppliers;
+pub mod treasury;
 pub mod tenant;
 pub mod users;
 
@@ -51,6 +52,7 @@ where
         .merge(installments::routes())
         .merge(purchases::routes())
         .merge(suppliers::routes())
+        .merge(treasury::routes())
         .merge(tenant::routes())
         .with_state(state)
 }
