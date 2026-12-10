@@ -245,3 +245,129 @@ async fn a_sale_numbers_itself_keeps_its_price_and_moves_the_stock() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// A wrong sale has to be cancellable: the row stays, the stock comes back, and
+/// the journal keeps both the sale and its reversal, so the books still balance.
+#[tokio::test]
+async fn a_sale_can_be_cancelled_and_its_reversal_is_posted() {
+    let database_url = match std::env::var("DATABASE_URL") {
+        Ok(url) if !url.is_empty() => url,
+        _ => {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        }
+    };
+
+    let pool = pg::connect(&database_url, 5).await.expect("connect to postgres");
+    pg::migrate(&pool).await.expect("migrate");
+
+    let app: axum::Router = v1::routes(pool, test_config());
+    let token = register_tenant(&app, "void").await;
+
+    let (_, warehouse) = post(
+        &app,
+        "/api/v1/warehouses",
+        &token,
+        json!({ "name": "Main store", "code": "MAIN" }),
+    )
+    .await;
+    let warehouse_id = warehouse["id"].as_str().expect("warehouse id").to_string();
+
+    let (_, product) = post(
+        &app,
+        "/api/v1/products",
+        &token,
+        json!({ "sku": "TEA-1", "name": "Black tea", "unit": "kg", "price": "12.50" }),
+    )
+    .await;
+    let product_id = product["id"].as_str().expect("product id").to_string();
+
+    post(
+        &app,
+        "/api/v1/stock/movements",
+        &token,
+        json!({
+            "warehouseId": warehouse_id,
+            "productId": product_id,
+            "delta": "10",
+            "reason": "delivery",
+        }),
+    )
+    .await;
+
+    let (status, sale) = post(
+        &app,
+        "/api/v1/sales",
+        &token,
+        json!({
+            "warehouseId": warehouse_id,
+            "items": [{ "productId": product_id, "quantity": "3" }],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sale}");
+    let sale_id = sale["id"].as_str().expect("sale id").to_string();
+
+    // Cancel it, with the reason the shopkeeper typed.
+    let (status, cancelled) = post(
+        &app,
+        &format!("/api/v1/sales/{sale_id}/void"),
+        &token,
+        json!({ "reason": "wrong customer" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert!(cancelled["voidedAt"].is_string(), "{cancelled}");
+    assert_eq!(cancelled["voidedReason"], "wrong customer");
+
+    // The goods are back on the shelf.
+    let (_, stock) = get(&app, "/api/v1/stock", &token).await;
+    assert_eq!(number(&stock[0]["quantity"]), 10.0, "{stock}");
+
+    // The journal keeps the sale and posts its reversal beside it.
+    let (_, journal) = get(&app, "/api/v1/journal", &token).await;
+    let entries = journal.as_array().expect("journal");
+    assert_eq!(entries.len(), 2, "{journal}");
+    let original = entries
+        .iter()
+        .find(|entry| entry["source"] == "sale")
+        .unwrap_or_else(|| panic!("the sale entry is gone: {journal}"));
+    let reversal = entries
+        .iter()
+        .find(|entry| entry["source"] == "sale_void")
+        .unwrap_or_else(|| panic!("no reversal entry: {journal}"));
+    // The sale credited sales and debited the drawer; the reversal does the
+    // opposite, line for line.
+    let side = |entry: &Value, code: &str, field: &str| -> f64 {
+        entry["lines"]
+            .as_array()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter(|line| line["code"] == code)
+                    .map(|line| number(&line[field]))
+                    .sum()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(side(original, "4000", "credit"), 37.5, "{original}");
+    assert_eq!(side(original, "1100", "debit"), 37.5, "{original}");
+    assert_eq!(side(reversal, "4000", "debit"), 37.5, "{reversal}");
+    assert_eq!(side(reversal, "1100", "credit"), 37.5, "{reversal}");
+
+    // The books are back where they started, and they still agree.
+    let (_, sheet) = get(&app, "/api/v1/balance-sheet", &token).await;
+    assert_eq!(number(&sheet["revenue"]), 0.0, "{sheet}");
+    assert_eq!(number(&sheet["assets"]), 0.0, "{sheet}");
+    assert_eq!(sheet["balanced"], true, "{sheet}");
+
+    // A second cancellation is refused rather than posting a second reversal.
+    let (status, again) = post(
+        &app,
+        &format!("/api/v1/sales/{sale_id}/void"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+}
