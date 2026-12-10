@@ -15,6 +15,7 @@ use sqlx::PgPool;
 
 use crate::AppConfig;
 
+pub mod accounting;
 pub mod auth;
 pub mod customers;
 pub mod extract;
@@ -53,6 +54,7 @@ where
         .merge(purchases::routes())
         .merge(suppliers::routes())
         .merge(treasury::routes())
+        .merge(accounting::routes())
         .merge(tenant::routes())
         .with_state(state)
 }
