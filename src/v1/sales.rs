@@ -15,6 +15,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::accounting;
 use super::extract::AuthUser;
 use super::V1State;
 use crate::errors::{ApiError, ApiResult};
@@ -278,6 +279,25 @@ async fn create_sale(
         .fetch_one(&mut *tx)
         .await?;
         items.push(item);
+    }
+
+    // The sale is money earned: cash in, sales out. Same transaction as the sale.
+    if total > Decimal::ZERO {
+        let memo = format!("بيع #{number}");
+        accounting::post(
+            &mut tx,
+            user.tenant_id,
+            Utc::now().date_naive(),
+            &memo,
+            "sale",
+            Some(sale.id),
+            Some(user.id),
+            &[
+                accounting::Posting::debit(accounting::CASH, total, &memo),
+                accounting::Posting::credit(accounting::SALES, total, &memo),
+            ],
+        )
+        .await?;
     }
 
     tx.commit().await?;

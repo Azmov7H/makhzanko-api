@@ -13,6 +13,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::accounting;
 use super::extract::AuthUser;
 use super::V1State;
 use crate::errors::{ApiError, ApiResult};
@@ -143,6 +144,8 @@ async fn create_expense(
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty());
 
+    let mut tx = state.pg.begin().await?;
+
     let row = sqlx::query_as::<_, Expense>(&format!(
         "insert into expenses \
             (tenant_id, amount, category, description, spent_at, note, created_by) \
@@ -156,8 +159,27 @@ async fn create_expense(
     .bind(body.spent_at)
     .bind(note)
     .bind(user.id)
-    .fetch_one(&state.pg)
+    .fetch_one(&mut *tx)
     .await?;
+
+    // Money left the drawer as an expense. Same transaction as the expense.
+    let memo = format!("مصروف: {}", row.description);
+    accounting::post(
+        &mut tx,
+        user.tenant_id,
+        row.spent_at,
+        &memo,
+        "expense",
+        Some(row.id),
+        Some(user.id),
+        &[
+            accounting::Posting::debit(accounting::EXPENSES, row.amount, &memo),
+            accounting::Posting::credit(accounting::CASH, row.amount, &memo),
+        ],
+    )
+    .await?;
+
+    tx.commit().await?;
     Ok(Json(row))
 }
 
@@ -166,15 +188,21 @@ async fn delete_expense(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let mut tx = state.pg.begin().await?;
+
     let deleted = sqlx::query("delete from expenses where id = $1 and tenant_id = $2")
         .bind(id)
         .bind(user.tenant_id)
-        .execute(&state.pg)
+        .execute(&mut *tx)
         .await?;
 
     if deleted.rows_affected() == 0 {
         return Err(ApiError::NotFound("expense not found".to_string()));
     }
 
+    // The journal keeps no movement the shop has removed.
+    accounting::remove_source(&mut tx, user.tenant_id, "expense", id).await?;
+
+    tx.commit().await?;
     Ok(Json(serde_json::json!({ "deleted": true })))
 }

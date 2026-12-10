@@ -14,6 +14,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::accounting;
 use super::extract::AuthUser;
 use super::V1State;
 use crate::errors::{ApiError, ApiResult};
@@ -100,6 +101,8 @@ async fn create_movement(
         ));
     }
 
+    let mut tx = state.pg.begin().await?;
+
     let row = sqlx::query_as::<_, CashMovement>(&format!(
         "insert into cash_movements (tenant_id, direction, amount, description, moved_at, created_by) \
          values ($1, $2, $3, $4, coalesce($5, current_date), $6) \
@@ -111,8 +114,38 @@ async fn create_movement(
     .bind(body.description.trim())
     .bind(body.moved_at)
     .bind(user.id)
-    .fetch_one(&state.pg)
+    .fetch_one(&mut *tx)
     .await?;
 
+    // Money the owner put in (or took out): the drawer moves against capital.
+    let memo = if row.description.is_empty() {
+        "حركة خزينة".to_string()
+    } else {
+        row.description.clone()
+    };
+    let postings = if row.direction == "in" {
+        vec![
+            accounting::Posting::debit(accounting::CASH, row.amount, &memo),
+            accounting::Posting::credit(accounting::CAPITAL, row.amount, &memo),
+        ]
+    } else {
+        vec![
+            accounting::Posting::debit(accounting::CAPITAL, row.amount, &memo),
+            accounting::Posting::credit(accounting::CASH, row.amount, &memo),
+        ]
+    };
+    accounting::post(
+        &mut tx,
+        user.tenant_id,
+        row.moved_at,
+        &memo,
+        "treasury",
+        Some(row.id),
+        Some(user.id),
+        &postings,
+    )
+    .await?;
+
+    tx.commit().await?;
     Ok(Json(row))
 }

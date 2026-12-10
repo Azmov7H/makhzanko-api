@@ -13,6 +13,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::accounting;
 use super::extract::AuthUser;
 use super::V1State;
 use crate::errors::{ApiError, ApiResult};
@@ -299,6 +300,25 @@ async fn create_purchase(
         .fetch_one(&mut *tx)
         .await?;
         items.push(item);
+    }
+
+    // Stock came in and the supplier is owed for it.
+    if total > Decimal::ZERO {
+        let memo = format!("شراء #{}", purchase.number);
+        accounting::post(
+            &mut tx,
+            user.tenant_id,
+            purchase.purchased_at,
+            &memo,
+            "purchase",
+            Some(purchase.id),
+            Some(user.id),
+            &[
+                accounting::Posting::debit(accounting::STOCK, total, &memo),
+                accounting::Posting::credit(accounting::SUPPLIERS, total, &memo),
+            ],
+        )
+        .await?;
     }
 
     tx.commit().await?;
