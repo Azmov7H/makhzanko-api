@@ -30,6 +30,7 @@ pub fn routes() -> Router<V1State> {
             get(get_installment).patch(update_installment),
         )
         .route("/api/v1/installments/{id}/settle", post(settle_installment))
+        .route("/api/v1/installments/{id}/cancel", post(cancel_installment))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -232,6 +233,43 @@ async fn settle_installment(
             match exists {
                 Some(_) => Err(ApiError::BadRequest(
                     "this installment is already settled".to_string(),
+                )),
+                None => Err(ApiError::NotFound("installment not found".to_string())),
+            }
+        }
+    }
+}
+
+/// Call an installment off. The row stays with its own status, so the shop keeps
+/// the record of what was expected and then cancelled.
+async fn cancel_installment(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Installment>> {
+    let row = sqlx::query_as::<_, Installment>(&format!(
+        "update installments set status = 'cancelled', settled_at = null, updated_at = now() \
+         where id = $1 and tenant_id = $2 and status <> 'cancelled' \
+         returning {COLUMNS}"
+    ))
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&state.pg)
+    .await?;
+
+    match row {
+        Some(row) => Ok(Json(row)),
+        None => {
+            let exists = sqlx::query_as::<_, (String,)>(
+                "select status from installments where id = $1 and tenant_id = $2",
+            )
+            .bind(id)
+            .bind(user.tenant_id)
+            .fetch_optional(&state.pg)
+            .await?;
+            match exists {
+                Some(_) => Err(ApiError::Conflict(
+                    "this installment is already cancelled".to_string(),
                 )),
                 None => Err(ApiError::NotFound("installment not found".to_string())),
             }
