@@ -23,6 +23,10 @@ pub fn routes() -> Router<V1State> {
     Router::new()
         .route("/api/v1/treasury", get(get_treasury))
         .route("/api/v1/treasury/movements", post(create_movement))
+        .route(
+            "/api/v1/treasury/movements/{id}",
+            axum::routing::delete(delete_movement),
+        )
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -148,4 +152,29 @@ async fn create_movement(
 
     tx.commit().await?;
     Ok(Json(row))
+}
+
+/// Remove a movement and the entry it posted, so the books never keep a movement
+/// the shop has taken back.
+async fn delete_movement(
+    State(state): State<V1State>,
+    user: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let mut tx = state.pg.begin().await?;
+
+    let deleted = sqlx::query("delete from cash_movements where id = $1 and tenant_id = $2")
+        .bind(id)
+        .bind(user.tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if deleted.rows_affected() == 0 {
+        return Err(ApiError::NotFound("movement not found".to_string()));
+    }
+
+    accounting::remove_source(&mut tx, user.tenant_id, "treasury", id).await?;
+
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({ "deleted": true })))
 }

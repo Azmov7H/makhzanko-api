@@ -32,6 +32,8 @@ pub fn routes() -> Router<V1State> {
             get(list_entries).post(create_entry),
         )
         .route("/api/v1/journal/{id}", get(get_entry))
+        .route("/api/v1/accounts/{code}/ledger", get(get_ledger))
+        .route("/api/v1/balance-sheet", get(get_balance_sheet))
 }
 
 /// Cash in the drawer.
@@ -381,4 +383,155 @@ async fn create_entry(
     tx.commit().await?;
 
     get_entry(State(state), user, Path(id)).await
+}
+
+/// One line of an account's ledger, with the balance as it stood after that line.
+#[derive(Serialize)]
+pub struct LedgerLine {
+    #[serde(rename = "entryId")]
+    pub entry_id: Uuid,
+    pub number: i64,
+    pub date: NaiveDate,
+    pub description: String,
+    pub source: String,
+    pub debit: Decimal,
+    pub credit: Decimal,
+    pub running: Decimal,
+}
+
+#[derive(Serialize)]
+pub struct Ledger {
+    pub account: Account,
+    pub lines: Vec<LedgerLine>,
+    /// Where the account stands now, on its natural side.
+    pub closing: Decimal,
+}
+
+#[derive(Serialize)]
+pub struct BalanceSheet {
+    pub assets: Decimal,
+    pub liabilities: Decimal,
+    pub equity: Decimal,
+    pub revenue: Decimal,
+    pub expenses: Decimal,
+    /// What the shop earned: revenue minus expenses.
+    pub profit: Decimal,
+    /// Assets against liabilities, equity and the profit so far. A shopkeeper can
+    /// see at a glance that the two sides agree.
+    pub balanced: bool,
+}
+
+/// Credit-normal accounts read the other way round, so capital is never shown as a minus.
+fn natural(kind: &str, value: Decimal) -> Decimal {
+    match kind {
+        "liability" | "equity" | "revenue" => -value,
+        _ => value,
+    }
+}
+
+async fn get_ledger(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Path(code): Path<String>,
+) -> ApiResult<Json<Ledger>> {
+    let account = sqlx::query_as::<_, Account>(
+        "select a.id, a.code, a.name, a.kind, \
+            coalesce((select sum(l.debit - l.credit) from journal_lines l where l.account_id = a.id), 0) as balance \
+         from accounts a where a.tenant_id = $1 and a.code = $2",
+    )
+    .bind(user.tenant_id)
+    .bind(code.trim())
+    .fetch_optional(&state.pg)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("account not found".to_string()))?;
+
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        entry_id: Uuid,
+        number: i64,
+        date: NaiveDate,
+        description: String,
+        source: String,
+        debit: Decimal,
+        credit: Decimal,
+    }
+
+    let rows = sqlx::query_as::<_, Row>(
+        "select e.id as entry_id, e.number, e.entry_date as date, e.description, e.source, \
+                l.debit, l.credit \
+         from journal_lines l join journal_entries e on e.id = l.entry_id \
+         where e.tenant_id = $1 and l.account_id = $2 \
+         order by e.entry_date, e.number, l.id",
+    )
+    .bind(user.tenant_id)
+    .bind(account.id)
+    .fetch_all(&state.pg)
+    .await?;
+
+    let credit_normal = matches!(account.kind.as_str(), "liability" | "equity" | "revenue");
+    let mut running = Decimal::ZERO;
+    let mut lines = Vec::with_capacity(rows.len());
+    for row in rows {
+        let step = if credit_normal {
+            row.credit - row.debit
+        } else {
+            row.debit - row.credit
+        };
+        running += step;
+        lines.push(LedgerLine {
+            entry_id: row.entry_id,
+            number: row.number,
+            date: row.date,
+            description: row.description,
+            source: row.source,
+            debit: row.debit,
+            credit: row.credit,
+            running,
+        });
+    }
+
+    Ok(Json(Ledger {
+        account,
+        lines,
+        closing: running,
+    }))
+}
+
+async fn get_balance_sheet(
+    State(state): State<V1State>,
+    user: AuthUser,
+) -> ApiResult<Json<BalanceSheet>> {
+    let rows = sqlx::query_as::<_, Account>(
+        "select a.id, a.code, a.name, a.kind, \
+            coalesce((select sum(l.debit - l.credit) from journal_lines l where l.account_id = a.id), 0) as balance \
+         from accounts a where a.tenant_id = $1",
+    )
+    .bind(user.tenant_id)
+    .fetch_all(&state.pg)
+    .await?;
+
+    let mut sheet = BalanceSheet {
+        assets: Decimal::ZERO,
+        liabilities: Decimal::ZERO,
+        equity: Decimal::ZERO,
+        revenue: Decimal::ZERO,
+        expenses: Decimal::ZERO,
+        profit: Decimal::ZERO,
+        balanced: true,
+    };
+    for account in rows {
+        let value = natural(&account.kind, account.balance);
+        match account.kind.as_str() {
+            "asset" => sheet.assets += value,
+            "liability" => sheet.liabilities += value,
+            "equity" => sheet.equity += value,
+            "revenue" => sheet.revenue += value,
+            "expense" => sheet.expenses += value,
+            _ => {}
+        }
+    }
+    sheet.profit = sheet.revenue - sheet.expenses;
+    sheet.balanced = sheet.assets == sheet.liabilities + sheet.equity + sheet.profit;
+
+    Ok(Json(sheet))
 }
