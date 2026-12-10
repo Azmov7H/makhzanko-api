@@ -5,7 +5,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{DateTime, NaiveDate, Utc};
@@ -22,6 +22,7 @@ pub fn routes() -> Router<V1State> {
     Router::new()
         .route("/api/v1/purchases", get(list_purchases).post(create_purchase))
         .route("/api/v1/purchases/{id}", get(get_purchase))
+        .route("/api/v1/purchases/{id}/void", post(void_purchase))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -42,6 +43,11 @@ pub struct Purchase {
     pub note: Option<String>,
     #[serde(rename = "createdAt")]
     pub created_at: DateTime<Utc>,
+    /// Set when the purchase was cancelled; the row and its entry stay in the books.
+    #[serde(rename = "voidedAt")]
+    pub voided_at: Option<DateTime<Utc>>,
+    #[serde(rename = "voidedReason")]
+    pub voided_reason: Option<String>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -95,7 +101,8 @@ pub struct CreatePurchaseRequest {
 }
 
 const PURCHASE_COLUMNS: &str = "p.id, p.number, p.supplier_id, s.name as supplier_name, \
-     p.warehouse_id, p.total, p.paid, p.purchased_at, p.note, p.created_at";
+     p.warehouse_id, p.total, p.paid, p.purchased_at, p.note, p.created_at, \
+     p.voided_at, p.voided_reason";
 
 async fn list_purchases(
     State(state): State<V1State>,
@@ -333,4 +340,130 @@ async fn create_purchase(
     tx.commit().await?;
 
     Ok(Json(PurchaseWithItems { purchase, items }))
+}
+
+#[derive(Deserialize)]
+pub struct VoidRequest {
+    pub reason: Option<String>,
+}
+
+/// Cancel a purchase without erasing it. The stock it brought in goes back out,
+/// the row is marked with the time and reason, and the entry that booked it is
+/// reversed in the journal, so the books show both the purchase and its undoing.
+async fn void_purchase(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+    body: Option<Json<VoidRequest>>,
+) -> ApiResult<Json<Purchase>> {
+    let reason = body.and_then(|Json(body)| body.reason);
+    let mut tx = state.pg.begin().await?;
+
+    let purchase = sqlx::query_as::<_, Purchase>(&format!(
+        "select {PURCHASE_COLUMNS} from purchases p \
+         join suppliers s on s.id = p.supplier_id \
+         where p.id = $1 and p.tenant_id = $2 for update of p"
+    ))
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("purchase not found".to_string()))?;
+
+    if purchase.voided_at.is_some() {
+        return Err(ApiError::Conflict("purchase already voided".to_string()));
+    }
+
+    let items: Vec<(Uuid, Decimal)> = sqlx::query_as(
+        "select product_id, quantity from purchase_items where purchase_id = $1",
+    )
+    .bind(purchase.id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    // The stock this purchase brought in goes back out. If the shop already sold
+    // it, the purchase cannot be taken back quietly.
+    for (product_id, quantity) in &items {
+        let current: Option<(Decimal,)> = sqlx::query_as(
+            "select quantity from stock_levels \
+             where warehouse_id = $1 and product_id = $2 for update",
+        )
+        .bind(purchase.warehouse_id)
+        .bind(product_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let current = current.map(|(quantity,)| quantity).unwrap_or_default();
+        let next = current - quantity;
+        if next < Decimal::ZERO {
+            return Err(ApiError::BadRequest(format!(
+                "only {current} of {product_id} left in stock, so purchase #{} cannot be taken back",
+                purchase.number
+            )));
+        }
+
+        sqlx::query(
+            "insert into stock_levels (warehouse_id, product_id, quantity) values ($1, $2, $3) \
+             on conflict (warehouse_id, product_id) \
+             do update set quantity = $3, updated_at = now()",
+        )
+        .bind(purchase.warehouse_id)
+        .bind(product_id)
+        .bind(next)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "insert into stock_movements \
+                (tenant_id, warehouse_id, product_id, delta, reason, note, created_by) \
+             values ($1, $2, $3, $4, 'purchase_void', $5, $6)",
+        )
+        .bind(user.tenant_id)
+        .bind(purchase.warehouse_id)
+        .bind(product_id)
+        .bind(-quantity)
+        .bind(format!("void purchase #{}", purchase.number))
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if purchase.total > Decimal::ZERO {
+        let memo = format!("إلغاء شراء #{}", purchase.number);
+        let debit_account = if purchase.paid {
+            accounting::CASH
+        } else {
+            accounting::SUPPLIERS
+        };
+        accounting::post(
+            &mut tx,
+            user.tenant_id,
+            Utc::now().date_naive(),
+            &memo,
+            "purchase_void",
+            Some(purchase.id),
+            Some(user.id),
+            &[
+                accounting::Posting::debit(debit_account, purchase.total, &memo),
+                accounting::Posting::credit(accounting::STOCK, purchase.total, &memo),
+            ],
+        )
+        .await?;
+    }
+
+    let voided = sqlx::query_as::<_, Purchase>(&format!(
+        "with updated as ( \
+            update purchases set voided_at = now(), voided_reason = $3 \
+            where id = $1 and tenant_id = $2 returning * \
+         ) \
+         select {PURCHASE_COLUMNS} from updated p \
+         join suppliers s on s.id = p.supplier_id"
+    ))
+    .bind(purchase.id)
+    .bind(user.tenant_id)
+    .bind(reason.as_deref())
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Json(voided))
 }
