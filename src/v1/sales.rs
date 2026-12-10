@@ -35,6 +35,8 @@ pub struct Sale {
     #[serde(rename = "warehouseId")]
     pub warehouse_id: Uuid,
     pub total: Decimal,
+    /// True when the customer paid on the spot; false when they owe it.
+    pub paid: bool,
     pub note: Option<String>,
     #[serde(rename = "createdAt")]
     pub created_at: DateTime<Utc>,
@@ -65,6 +67,8 @@ pub struct CreateSaleRequest {
     pub warehouse_id: Uuid,
     #[serde(rename = "customerId")]
     pub customer_id: Option<Uuid>,
+    /// Left out means paid, which is how every sale behaved before the flag.
+    pub paid: Option<bool>,
     pub note: Option<String>,
     pub items: Vec<CreateSaleItem>,
 }
@@ -80,7 +84,7 @@ pub struct CreateSaleItem {
 }
 
 const SALE_COLUMNS: &str =
-    "id, number, customer_id, warehouse_id, total, note, created_at";
+    "id, number, customer_id, warehouse_id, total, paid, note, created_at";
 
 async fn list_sales(
     State(state): State<V1State>,
@@ -249,9 +253,11 @@ async fn create_sale(
         lines.push((item.product_id, item.quantity, unit_price, line_total));
     }
 
+    let paid = body.paid.unwrap_or(true);
+
     let sale = sqlx::query_as::<_, Sale>(&format!(
-        "insert into sales (tenant_id, customer_id, warehouse_id, number, total, note, created_by) \
-         values ($1, $2, $3, $4, $5, $6, $7) \
+        "insert into sales (tenant_id, customer_id, warehouse_id, number, total, paid, note, created_by) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8) \
          returning {SALE_COLUMNS}"
     ))
     .bind(user.tenant_id)
@@ -259,6 +265,7 @@ async fn create_sale(
     .bind(body.warehouse_id)
     .bind(number)
     .bind(total)
+    .bind(paid)
     .bind(body.note.as_deref())
     .bind(user.id)
     .fetch_one(&mut *tx)
@@ -281,9 +288,11 @@ async fn create_sale(
         items.push(item);
     }
 
-    // The sale is money earned: cash in, sales out. Same transaction as the sale.
+    // The sale is money earned. Paid on the spot goes to the drawer; on credit
+    // it becomes what the customer owes. Same transaction as the sale.
     if total > Decimal::ZERO {
         let memo = format!("بيع #{number}");
+        let debit_account = if paid { accounting::CASH } else { accounting::CUSTOMERS };
         accounting::post(
             &mut tx,
             user.tenant_id,
@@ -293,7 +302,7 @@ async fn create_sale(
             Some(sale.id),
             Some(user.id),
             &[
-                accounting::Posting::debit(accounting::CASH, total, &memo),
+                accounting::Posting::debit(debit_account, total, &memo),
                 accounting::Posting::credit(accounting::SALES, total, &memo),
             ],
         )
