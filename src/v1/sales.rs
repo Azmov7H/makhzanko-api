@@ -7,7 +7,7 @@
 
 use axum::{
     extract::{Path, State},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{DateTime, Utc};
@@ -24,6 +24,7 @@ pub fn routes() -> Router<V1State> {
     Router::new()
         .route("/api/v1/sales", get(list_sales).post(create_sale))
         .route("/api/v1/sales/{id}", get(get_sale))
+        .route("/api/v1/sales/{id}/void", post(void_sale))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -40,6 +41,11 @@ pub struct Sale {
     pub note: Option<String>,
     #[serde(rename = "createdAt")]
     pub created_at: DateTime<Utc>,
+    /// Set when the sale was cancelled; the row and its entry stay in the books.
+    #[serde(rename = "voidedAt")]
+    pub voided_at: Option<DateTime<Utc>>,
+    #[serde(rename = "voidedReason")]
+    pub voided_reason: Option<String>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -84,7 +90,7 @@ pub struct CreateSaleItem {
 }
 
 const SALE_COLUMNS: &str =
-    "id, number, customer_id, warehouse_id, total, paid, note, created_at";
+    "id, number, customer_id, warehouse_id, total, paid, note, created_at, voided_at, voided_reason";
 
 async fn list_sales(
     State(state): State<V1State>,
@@ -312,4 +318,116 @@ async fn create_sale(
     tx.commit().await?;
 
     Ok(Json(SaleWithItems { sale, items }))
+}
+
+#[derive(Deserialize)]
+pub struct VoidRequest {
+    pub reason: Option<String>,
+}
+
+/// Cancel a sale without erasing it. The stock comes back, the row is marked
+/// with the time and reason, and the entry that booked the sale is reversed in
+/// the journal, so the books show both the sale and its undoing.
+async fn void_sale(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+    body: Option<Json<VoidRequest>>,
+) -> ApiResult<Json<Sale>> {
+    let reason = body.and_then(|Json(body)| body.reason);
+    let mut tx = state.pg.begin().await?;
+
+    let sale = sqlx::query_as::<_, Sale>(&format!(
+        "select {SALE_COLUMNS} from sales where id = $1 and tenant_id = $2 for update"
+    ))
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("sale not found".to_string()))?;
+
+    if sale.voided_at.is_some() {
+        return Err(ApiError::Conflict("sale already voided".to_string()));
+    }
+
+    let items = sqlx::query_as::<_, SaleItem>(
+        "select id, product_id, quantity, unit_price, line_total from sale_items where sale_id = $1",
+    )
+    .bind(sale.id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    // The goods came back to the shelf.
+    for item in &items {
+        let current: Option<(Decimal,)> = sqlx::query_as(
+            "select quantity from stock_levels \
+             where warehouse_id = $1 and product_id = $2 for update",
+        )
+        .bind(sale.warehouse_id)
+        .bind(item.product_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let current = current.map(|(quantity,)| quantity).unwrap_or_default();
+
+        sqlx::query(
+            "insert into stock_levels (warehouse_id, product_id, quantity) values ($1, $2, $3) \
+             on conflict (warehouse_id, product_id) \
+             do update set quantity = $3, updated_at = now()",
+        )
+        .bind(sale.warehouse_id)
+        .bind(item.product_id)
+        .bind(current + item.quantity)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "insert into stock_movements \
+                (tenant_id, warehouse_id, product_id, delta, reason, note, created_by) \
+             values ($1, $2, $3, $4, 'sale_void', $5, $6)",
+        )
+        .bind(user.tenant_id)
+        .bind(sale.warehouse_id)
+        .bind(item.product_id)
+        .bind(item.quantity)
+        .bind(format!("void sale #{}", sale.number))
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if sale.total > Decimal::ZERO {
+        let memo = format!("إلغاء بيع #{}", sale.number);
+        let credit_account = if sale.paid {
+            accounting::CASH
+        } else {
+            accounting::CUSTOMERS
+        };
+        accounting::post(
+            &mut tx,
+            user.tenant_id,
+            Utc::now().date_naive(),
+            &memo,
+            "sale_void",
+            Some(sale.id),
+            Some(user.id),
+            &[
+                accounting::Posting::debit(accounting::SALES, sale.total, &memo),
+                accounting::Posting::credit(credit_account, sale.total, &memo),
+            ],
+        )
+        .await?;
+    }
+
+    let voided = sqlx::query_as::<_, Sale>(&format!(
+        "update sales set voided_at = now(), voided_reason = $3 \
+         where id = $1 and tenant_id = $2 returning {SALE_COLUMNS}"
+    ))
+    .bind(sale.id)
+    .bind(user.tenant_id)
+    .bind(reason.as_deref())
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Json(voided))
 }
