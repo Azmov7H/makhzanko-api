@@ -35,6 +35,8 @@ pub struct Purchase {
     #[serde(rename = "warehouseId")]
     pub warehouse_id: Uuid,
     pub total: Decimal,
+    /// True when the shop paid the supplier on the spot; false when it owes it.
+    pub paid: bool,
     #[serde(rename = "purchasedAt")]
     pub purchased_at: NaiveDate,
     pub note: Option<String>,
@@ -86,12 +88,14 @@ pub struct CreatePurchaseRequest {
     pub warehouse_id: Uuid,
     #[serde(rename = "purchasedAt")]
     pub purchased_at: Option<NaiveDate>,
+    /// Left out means paid, which is how every purchase behaved before the flag.
+    pub paid: Option<bool>,
     pub note: Option<String>,
     pub items: Vec<CreatePurchaseLine>,
 }
 
 const PURCHASE_COLUMNS: &str = "p.id, p.number, p.supplier_id, s.name as supplier_name, \
-     p.warehouse_id, p.total, p.purchased_at, p.note, p.created_at";
+     p.warehouse_id, p.total, p.paid, p.purchased_at, p.note, p.created_at";
 
 async fn list_purchases(
     State(state): State<V1State>,
@@ -258,11 +262,13 @@ async fn create_purchase(
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty());
 
+    let paid = body.paid.unwrap_or(true);
+
     let purchase = sqlx::query_as::<_, Purchase>(&format!(
         "with inserted as ( \
             insert into purchases \
-                (tenant_id, supplier_id, warehouse_id, number, total, purchased_at, note, created_by) \
-            values ($1, $2, $3, $4, $5, coalesce($6, current_date), $7, $8) \
+                (tenant_id, supplier_id, warehouse_id, number, total, paid, purchased_at, note, created_by) \
+            values ($1, $2, $3, $4, $5, $6, coalesce($7, current_date), $8, $9) \
             returning * \
          ) \
          select {PURCHASE_COLUMNS} from inserted p \
@@ -273,6 +279,7 @@ async fn create_purchase(
     .bind(body.warehouse_id)
     .bind(number)
     .bind(total)
+    .bind(paid)
     .bind(body.purchased_at)
     .bind(note)
     .bind(user.id)
@@ -302,9 +309,11 @@ async fn create_purchase(
         items.push(item);
     }
 
-    // Stock came in and the supplier is owed for it.
+    // Stock came in. Paid on the spot leaves the drawer; on credit the supplier
+    // is owed for it.
     if total > Decimal::ZERO {
         let memo = format!("شراء #{}", purchase.number);
+        let credit_account = if paid { accounting::CASH } else { accounting::SUPPLIERS };
         accounting::post(
             &mut tx,
             user.tenant_id,
@@ -315,7 +324,7 @@ async fn create_purchase(
             Some(user.id),
             &[
                 accounting::Posting::debit(accounting::STOCK, total, &memo),
-                accounting::Posting::credit(accounting::SUPPLIERS, total, &memo),
+                accounting::Posting::credit(credit_account, total, &memo),
             ],
         )
         .await?;
