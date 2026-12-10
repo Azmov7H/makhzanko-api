@@ -423,9 +423,15 @@ pub struct BalanceSheet {
 
 /// Credit-normal accounts read the other way round, so capital is never shown as a minus.
 fn natural(kind: &str, value: Decimal) -> Decimal {
-    match kind {
+    let shown = match kind {
         "liability" | "equity" | "revenue" => -value,
         _ => value,
+    };
+    // A credit-normal account with nothing in it would otherwise read as -0.
+    if shown.is_zero() {
+        Decimal::ZERO
+    } else {
+        shown
     }
 }
 
