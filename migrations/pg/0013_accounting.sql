@@ -92,5 +92,17 @@ language sql as $$
     on conflict (tenant_id, code) do nothing;
 $$;
 
+-- Every shop gets the chart the moment it is created, whichever path creates it.
+create function tenants_seed_accounts() returns trigger
+language plpgsql as $$
+begin
+    perform seed_default_accounts(new.id);
+    return new;
+end $$;
+
+create trigger tenants_seed_accounts
+    after insert on tenants
+    for each row execute function tenants_seed_accounts();
+
 -- Shops that already exist get the same chart.
 select seed_default_accounts(id) from tenants;
