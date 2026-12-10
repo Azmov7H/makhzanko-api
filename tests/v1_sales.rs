@@ -336,8 +336,24 @@ async fn a_sale_can_be_cancelled_and_its_reversal_is_posted() {
         .iter()
         .find(|entry| entry["source"] == "sale_void")
         .unwrap_or_else(|| panic!("no reversal entry: {journal}"));
-    assert_eq!(number(&original["total"]), 37.5, "{original}");
-    assert_eq!(number(&reversal["total"]), 37.5, "{reversal}");
+    // The sale credited sales and debited the drawer; the reversal does the
+    // opposite, line for line.
+    let side = |entry: &Value, code: &str, field: &str| -> f64 {
+        entry["lines"]
+            .as_array()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter(|line| line["code"] == code)
+                    .map(|line| number(&line[field]))
+                    .sum()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(side(original, "4000", "credit"), 37.5, "{original}");
+    assert_eq!(side(original, "1100", "debit"), 37.5, "{original}");
+    assert_eq!(side(reversal, "4000", "debit"), 37.5, "{reversal}");
+    assert_eq!(side(reversal, "1100", "credit"), 37.5, "{reversal}");
 
     // The books are back where they started, and they still agree.
     let (_, sheet) = get(&app, "/api/v1/balance-sheet", &token).await;
