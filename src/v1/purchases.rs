@@ -374,8 +374,10 @@ async fn void_purchase(
         return Err(ApiError::Conflict("purchase already voided".to_string()));
     }
 
-    let items: Vec<(Uuid, Decimal)> = sqlx::query_as(
-        "select product_id, quantity from purchase_items where purchase_id = $1",
+    // The sku, not the id: this message can reach the person at the counter.
+    let items: Vec<(Uuid, String, Decimal)> = sqlx::query_as(
+        "select i.product_id, p.sku, i.quantity from purchase_items i \
+         join products p on p.id = i.product_id where i.purchase_id = $1",
     )
     .bind(purchase.id)
     .fetch_all(&mut *tx)
@@ -383,7 +385,7 @@ async fn void_purchase(
 
     // The stock this purchase brought in goes back out. If the shop already sold
     // it, the purchase cannot be taken back quietly.
-    for (product_id, quantity) in &items {
+    for (product_id, sku, quantity) in &items {
         let current: Option<(Decimal,)> = sqlx::query_as(
             "select quantity from stock_levels \
              where warehouse_id = $1 and product_id = $2 for update",
@@ -396,7 +398,7 @@ async fn void_purchase(
         let next = current - quantity;
         if next < Decimal::ZERO {
             return Err(ApiError::BadRequest(format!(
-                "only {current} of {product_id} left in stock, so purchase #{} cannot be taken back",
+                "only {current} of {sku} left in stock, so purchase #{} cannot be taken back",
                 purchase.number
             )));
         }
