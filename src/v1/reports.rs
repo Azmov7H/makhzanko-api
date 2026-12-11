@@ -139,7 +139,7 @@ async fn summary(
         match code.as_str() {
             "1100" => cash = balance,
             "1200" => receivables = balance,
-            "2100" => payables = -balance,
+            "2100" => payables = if balance.is_zero() { Decimal::ZERO } else { -balance },
             _ => {}
         }
     }

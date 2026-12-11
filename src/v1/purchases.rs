@@ -429,7 +429,16 @@ async fn void_purchase(
         .await?;
     }
 
-    if purchase.total > Decimal::ZERO {
+    // Only a purchase that was booked has something to reverse.
+    let booked: Option<(Uuid,)> = sqlx::query_as(
+        "select id from journal_entries where tenant_id = $1 and source = 'purchase' and source_id = $2",
+    )
+    .bind(user.tenant_id)
+    .bind(purchase.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if purchase.total > Decimal::ZERO && booked.is_some() {
         let memo = format!("إلغاء شراء #{}", purchase.number);
         let debit_account = if purchase.paid {
             accounting::CASH

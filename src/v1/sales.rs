@@ -395,7 +395,17 @@ async fn void_sale(
         .await?;
     }
 
-    if sale.total > Decimal::ZERO {
+    // Only a sale that was booked has something to reverse. A sale from before
+    // the journal existed leaves nothing to undo there.
+    let booked: Option<(Uuid,)> = sqlx::query_as(
+        "select id from journal_entries where tenant_id = $1 and source = 'sale' and source_id = $2",
+    )
+    .bind(user.tenant_id)
+    .bind(sale.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if sale.total > Decimal::ZERO && booked.is_some() {
         let memo = format!("إلغاء بيع #{}", sale.number);
         let credit_account = if sale.paid {
             accounting::CASH
