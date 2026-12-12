@@ -43,6 +43,10 @@ pub struct Warehouse {
     pub id: Uuid,
     pub name: String,
     pub code: String,
+    /// How many products actually sit in this warehouse, meaning a stock level
+    /// above zero. It is a count of what is on the shelf, not of what has ever
+    /// passed through it.
+    pub products: i64,
 }
 
 #[derive(Deserialize)]
@@ -105,7 +109,10 @@ async fn list_warehouses(
     user: AuthUser,
 ) -> ApiResult<Json<Vec<Warehouse>>> {
     let rows = sqlx::query_as::<_, Warehouse>(
-        "select id, name, code from warehouses where tenant_id = $1 order by created_at",
+        "select w.id, w.name, w.code, \
+                (select count(*) from stock_levels sl \
+                  where sl.warehouse_id = w.id and sl.quantity > 0) as products \
+         from warehouses w where w.tenant_id = $1 order by w.created_at",
     )
     .bind(user.tenant_id)
     .fetch_all(&state.pg)
@@ -126,7 +133,7 @@ async fn create_warehouse(
 
     let row = sqlx::query_as::<_, Warehouse>(
         "insert into warehouses (tenant_id, name, code) values ($1, $2, $3) \
-         returning id, name, code",
+         returning id, name, code, 0::bigint as products",
     )
     .bind(user.tenant_id)
     .bind(name)
@@ -144,7 +151,10 @@ async fn get_warehouse(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Warehouse>> {
     let warehouse = sqlx::query_as::<_, Warehouse>(
-        "select id, name, code from warehouses where id = $1 and tenant_id = $2",
+        "select w.id, w.name, w.code, \
+                (select count(*) from stock_levels sl \
+                  where sl.warehouse_id = w.id and sl.quantity > 0) as products \
+         from warehouses w where w.id = $1 and w.tenant_id = $2",
     )
     .bind(id)
     .bind(user.tenant_id)
@@ -179,7 +189,7 @@ async fn update_warehouse(
             name = coalesce($3, name), \
             code = coalesce($4, code) \
          where id = $1 and tenant_id = $2 \
-         returning id, name, code",
+         returning id, name, code, 0::bigint as products",
     )
     .bind(id)
     .bind(user.tenant_id)
