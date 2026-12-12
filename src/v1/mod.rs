@@ -22,6 +22,7 @@ pub mod extract;
 pub mod inventory;
 pub mod movements;
 pub mod purchases;
+pub mod returns;
 pub mod reports;
 pub mod sales;
 pub mod expenses;
@@ -53,6 +54,7 @@ where
         .merge(expenses::routes())
         .merge(installments::routes())
         .merge(purchases::routes())
+        .merge(returns::routes())
         .merge(suppliers::routes())
         .merge(treasury::routes())
         .merge(accounting::routes())

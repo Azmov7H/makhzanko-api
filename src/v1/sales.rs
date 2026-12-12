@@ -6,16 +6,17 @@
 //! refused, and nothing from it is stored.
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::accounting;
+use super::returns::SaleReturn;
 use super::extract::AuthUser;
 use super::V1State;
 use crate::errors::{ApiError, ApiResult};
@@ -92,24 +93,102 @@ pub struct CreateSaleItem {
 const SALE_COLUMNS: &str =
     "id, number, customer_id, warehouse_id, total, paid, note, created_at, voided_at, voided_reason";
 
+/// How a shopkeeper finds the sale a customer is holding a bag from: by who
+/// bought it, or by what it was and roughly when. An invoice number is the one
+/// thing they do not have at that moment.
+#[derive(Deserialize)]
+pub struct ListSalesQuery {
+    #[serde(rename = "customerId")]
+    pub customer_id: Option<Uuid>,
+    #[serde(rename = "productId")]
+    pub product_id: Option<Uuid>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+}
+
+/// A sale with what has already come back from it, so the list can say that
+/// part of a sale was returned instead of looking untouched.
+#[derive(Serialize)]
+pub struct SaleWithReturned {
+    #[serde(flatten)]
+    pub sale: Sale,
+    #[serde(rename = "returnedTotal")]
+    pub returned_total: Decimal,
+}
+
 async fn list_sales(
     State(state): State<V1State>,
     user: AuthUser,
-) -> ApiResult<Json<Vec<Sale>>> {
+    Query(query): Query<ListSalesQuery>,
+) -> ApiResult<Json<Vec<SaleWithReturned>>> {
     let rows = sqlx::query_as::<_, Sale>(&format!(
-        "select {SALE_COLUMNS} from sales where tenant_id = $1 order by created_at desc limit 100"
+        "select {SALE_COLUMNS} from sales s \
+         where s.tenant_id = $1 \
+           and ($2::uuid is null or s.customer_id = $2) \
+           and ($3::uuid is null or exists ( \
+                select 1 from sale_items i where i.sale_id = s.id and i.product_id = $3)) \
+           and ($4::date is null or s.created_at::date >= $4::date) \
+           and ($5::date is null or s.created_at::date <= $5::date) \
+         order by s.created_at desc limit 100"
     ))
+    .bind(user.tenant_id)
+    .bind(query.customer_id)
+    .bind(query.product_id)
+    .bind(query.from)
+    .bind(query.to)
+    .fetch_all(&state.pg)
+    .await?;
+
+    let sums: Vec<(Uuid, Decimal)> = sqlx::query_as(
+        "select sale_id, sum(total) from sale_returns where tenant_id = $1 group by sale_id",
+    )
     .bind(user.tenant_id)
     .fetch_all(&state.pg)
     .await?;
+    let returned: std::collections::HashMap<Uuid, Decimal> = sums.into_iter().collect();
+
+    let rows = rows
+        .into_iter()
+        .map(|sale| SaleWithReturned {
+            returned_total: returned.get(&sale.id).copied().unwrap_or_default(),
+            sale,
+        })
+        .collect();
+
     Ok(Json(rows))
+}
+
+/// A sale line as the sale page needs it: what was sold and how much of it has
+/// already come back.
+#[derive(Serialize, sqlx::FromRow)]
+pub struct SaleItemReturned {
+    pub id: Uuid,
+    #[serde(rename = "productId")]
+    pub product_id: Uuid,
+    pub quantity: Decimal,
+    #[serde(rename = "unitPrice")]
+    pub unit_price: Decimal,
+    #[serde(rename = "lineTotal")]
+    pub line_total: Decimal,
+    #[serde(rename = "returnedQuantity")]
+    pub returned_quantity: Decimal,
+}
+
+/// One sale, its lines with what came back on each, and the returns themselves,
+/// so the shopkeeper standing at a sale can see that part of it was returned.
+#[derive(Serialize)]
+pub struct SaleDetail {
+    #[serde(flatten)]
+    pub sale: Sale,
+    pub items: Vec<SaleItemReturned>,
+    pub returns: Vec<SaleReturn>,
 }
 
 async fn get_sale(
     State(state): State<V1State>,
     user: AuthUser,
     Path(id): Path<Uuid>,
-) -> ApiResult<Json<SaleWithItems>> {
+) -> ApiResult<Json<SaleDetail>> {
     let sale = sqlx::query_as::<_, Sale>(&format!(
         "select {SALE_COLUMNS} from sales where id = $1 and tenant_id = $2"
     ))
@@ -119,8 +198,28 @@ async fn get_sale(
     .await?
     .ok_or_else(|| ApiError::NotFound("sale not found".to_string()))?;
 
-    let items = items_of(&state.pg, sale.id).await?;
-    Ok(Json(SaleWithItems { sale, items }))
+    let items = sqlx::query_as::<_, SaleItemReturned>(
+        "select si.id, si.product_id, si.quantity, si.unit_price, si.line_total, \
+                coalesce(sum(ri.quantity), 0) as returned_quantity \
+         from sale_items si \
+         left join sale_return_items ri on ri.sale_item_id = si.id \
+         where si.sale_id = $1 \
+         group by si.id, si.product_id, si.quantity, si.unit_price, si.line_total \
+         order by si.id",
+    )
+    .bind(sale.id)
+    .fetch_all(&state.pg)
+    .await?;
+
+    let returns = sqlx::query_as::<_, SaleReturn>(
+        "select id, number, sale_id, total, credited, cash, method, reason, created_at \
+         from sale_returns where sale_id = $1 order by created_at",
+    )
+    .bind(sale.id)
+    .fetch_all(&state.pg)
+    .await?;
+
+    Ok(Json(SaleDetail { sale, items, returns }))
 }
 
 async fn items_of(pool: &sqlx::PgPool, sale_id: Uuid) -> ApiResult<Vec<SaleItem>> {
