@@ -7,7 +7,7 @@
 //! duplicate rows.
 
 use axum::{
-    extract::State,
+    extract::{Path, State},
     routing::{get, post},
     Json, Router,
 };
@@ -23,6 +23,10 @@ pub fn routes() -> Router<V1State> {
     Router::new()
         .route("/api/v1/warehouses", get(list_warehouses).post(create_warehouse))
         .route("/api/v1/products", get(list_products).post(create_product))
+        .route(
+            "/api/v1/products/{id}",
+            get(get_product).patch(update_product),
+        )
         .route("/api/v1/stock", get(list_stock))
         .route("/api/v1/stock/adjust", post(adjust_stock))
 }
@@ -38,6 +42,14 @@ pub struct Warehouse {
 pub struct CreateWarehouseRequest {
     pub name: String,
     pub code: String,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateProductRequest {
+    pub sku: Option<String>,
+    pub name: Option<String>,
+    pub unit: Option<String>,
+    pub price: Option<Decimal>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -235,4 +247,74 @@ fn duplicate_sku(error: sqlx::Error) -> ApiError {
         }
         _ => ApiError::Sqlx(error),
     }
+}
+
+/// One product, for the product page.
+async fn get_product(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Product>> {
+    let product = sqlx::query_as::<_, Product>(
+        "select id, sku, name, unit, price from products where id = $1 and tenant_id = $2",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&state.pg)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("product not found".to_string()))?;
+
+    Ok(Json(product))
+}
+
+/// Edit a product. The sku stays unique inside the shop, so a clash is refused
+/// with a message a shopkeeper can act on rather than a database error.
+async fn update_product(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateProductRequest>,
+) -> ApiResult<Json<Product>> {
+    if let Some(sku) = body.sku.as_deref() {
+        if sku.trim().is_empty() {
+            return Err(ApiError::BadRequest("A sku cannot be empty".to_string()));
+        }
+    }
+    if let Some(name) = body.name.as_deref() {
+        if name.trim().is_empty() {
+            return Err(ApiError::BadRequest("A name cannot be empty".to_string()));
+        }
+    }
+    if let Some(price) = body.price {
+        if price < Decimal::ZERO {
+            return Err(ApiError::BadRequest("A price cannot be negative".to_string()));
+        }
+    }
+
+    let product = sqlx::query_as::<_, Product>(
+        "update products set \
+            sku = coalesce($3, sku), \
+            name = coalesce($4, name), \
+            unit = coalesce($5, unit), \
+            price = coalesce($6, price) \
+         where id = $1 and tenant_id = $2 \
+         returning id, sku, name, unit, price",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .bind(body.sku.as_deref().map(str::trim))
+    .bind(body.name.as_deref().map(str::trim))
+    .bind(body.unit.as_deref().map(str::trim))
+    .bind(body.price)
+    .fetch_optional(&state.pg)
+    .await
+    .map_err(|error| match &error {
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
+            ApiError::Conflict("Another product already uses that sku".to_string())
+        }
+        _ => ApiError::Sqlx(error),
+    })?
+    .ok_or_else(|| ApiError::NotFound("product not found".to_string()))?;
+
+    Ok(Json(product))
 }
