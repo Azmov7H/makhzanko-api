@@ -21,7 +21,14 @@ use crate::errors::{ApiError, ApiResult};
 
 pub fn routes() -> Router<V1State> {
     Router::new()
-        .route("/api/v1/warehouses", get(list_warehouses).post(create_warehouse))
+        .route(
+            "/api/v1/warehouses",
+            get(list_warehouses).post(create_warehouse),
+        )
+        .route(
+            "/api/v1/warehouses/{id}",
+            get(get_warehouse).patch(update_warehouse),
+        )
         .route("/api/v1/products", get(list_products).post(create_product))
         .route(
             "/api/v1/products/{id}",
@@ -42,6 +49,12 @@ pub struct Warehouse {
 pub struct CreateWarehouseRequest {
     pub name: String,
     pub code: String,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateWarehouseRequest {
+    pub name: Option<String>,
+    pub code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +136,61 @@ async fn create_warehouse(
     .map_err(duplicate_code)?;
 
     Ok(Json(row))
+}
+
+async fn get_warehouse(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Warehouse>> {
+    let warehouse = sqlx::query_as::<_, Warehouse>(
+        "select id, name, code from warehouses where id = $1 and tenant_id = $2",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&state.pg)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("warehouse not found".to_string()))?;
+
+    Ok(Json(warehouse))
+}
+
+/// A warehouse is renamed in place. Its stock, its movements and every sale that
+/// left from it keep pointing at the same row, so nothing has to be moved.
+async fn update_warehouse(
+    State(state): State<V1State>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateWarehouseRequest>,
+) -> ApiResult<Json<Warehouse>> {
+    if let Some(name) = body.name.as_deref() {
+        if name.trim().is_empty() {
+            return Err(ApiError::BadRequest("A name cannot be empty".to_string()));
+        }
+    }
+    if let Some(code) = body.code.as_deref() {
+        if code.trim().is_empty() {
+            return Err(ApiError::BadRequest("A code cannot be empty".to_string()));
+        }
+    }
+
+    let warehouse = sqlx::query_as::<_, Warehouse>(
+        "update warehouses set \
+            name = coalesce($3, name), \
+            code = coalesce($4, code) \
+         where id = $1 and tenant_id = $2 \
+         returning id, name, code",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .bind(body.name.as_deref().map(str::trim))
+    .bind(body.code.as_deref().map(str::trim))
+    .fetch_optional(&state.pg)
+    .await
+    .map_err(duplicate_code)?
+    .ok_or_else(|| ApiError::NotFound("warehouse not found".to_string()))?;
+
+    Ok(Json(warehouse))
 }
 
 async fn list_products(

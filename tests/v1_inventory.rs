@@ -218,3 +218,84 @@ async fn stock_moves_one_row_and_stays_inside_its_tenant() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+async fn patch(app: &axum::Router, uri: &str, token: &str, body: Value) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    (status, body_json(response).await)
+}
+
+#[tokio::test]
+async fn a_warehouse_is_read_and_renamed_in_place() {
+    let database_url = match std::env::var("DATABASE_URL") {
+        Ok(url) if !url.is_empty() => url,
+        _ => {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        }
+    };
+
+    let pool = pg::connect(&database_url, 5).await.expect("connect to postgres");
+    pg::migrate(&pool).await.expect("migrate");
+
+    let app: axum::Router = v1::routes(pool, test_config());
+    let token = register_tenant(&app, "w").await;
+
+    let (status, warehouse) = post(
+        &app,
+        "/api/v1/warehouses",
+        &token,
+        json!({ "name": "Main store", "code": "MAIN" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{warehouse}");
+    let id = warehouse["id"].as_str().expect("warehouse id").to_string();
+    let uri = format!("/api/v1/warehouses/{id}");
+
+    // 1. One warehouse is readable on its own.
+    let (status, read) = get(&app, &uri, &token).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["name"], "Main store", "{read}");
+    assert_eq!(read["code"], "MAIN", "{read}");
+
+    // 2. Renaming keeps the code, and trimming happens on the way in.
+    let (status, renamed) = patch(&app, &uri, &token, json!({ "name": "  Main warehouse  " })).await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["name"], "Main warehouse", "{renamed}");
+    assert_eq!(renamed["code"], "MAIN", "{renamed}");
+
+    // 3. An empty name is refused rather than stored.
+    let (status, _) = patch(&app, &uri, &token, json!({ "name": "   " })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 4. A code another warehouse already uses is a conflict.
+    let (status, _) = post(
+        &app,
+        "/api/v1/warehouses",
+        &token,
+        json!({ "name": "Second store", "code": "SECOND" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = patch(&app, &uri, &token, json!({ "code": "SECOND" })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 5. Another tenant cannot read it and cannot rename it.
+    let other = register_tenant(&app, "x").await;
+    let (status, _) = get(&app, &uri, &other).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = patch(&app, &uri, &other, json!({ "name": "Taken" })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
